@@ -22,18 +22,18 @@ struct AgentAPIView: View {
         store.physicalDevices.filter { $0.isReady }
     }
 
-    private var activeDefaultDeviceSummary: (title: String, isPhysical: Bool, serial: String?) {
+    private var activeDefaultDeviceSummary: (title: String, isPhysical: Bool, serial: String?, vmConfig: VMInstanceConfig?) {
         if server.preferPhysicalDevice, let phys = readyPhysicalDevices.first {
-            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial)
+            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial, nil)
         }
         if let inst = store.instances.first(where: { store.runtimeStates[$0.id]?.isRunning == true }),
            let serial = store.runtimeStates[inst.id]?.serial {
-            return ("\(inst.displayName) (虚拟机 · \(serial))", false, serial)
+            return ("\(inst.displayName) (\(serial))", false, serial, inst)
         }
         if let phys = readyPhysicalDevices.first {
-            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial)
+            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial, nil)
         }
-        return ("当前无在线真机或虚拟机", false, nil)
+        return ("当前无运行中的手机实例", false, nil, nil)
     }
 
     var body: some View {
@@ -43,7 +43,7 @@ struct AgentAPIView: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text("AI 手机操控接口（真机 + 虚拟机双引擎）")
+                            Text("本地 AI 手机操控接口")
                                 .font(.title2.bold())
                             Text(server.isRunning ? "运行中" : "已关闭")
                                 .font(.caption.bold())
@@ -52,7 +52,7 @@ struct AgentAPIView: View {
                                 .background(server.isRunning ? Color.green.opacity(0.18) : Color.secondary.opacity(0.16), in: Capsule())
                                 .foregroundColor(server.isRunning ? .green : .secondary)
                         }
-                        Text("插上一台二手不 Root 安卓真机即可自动接管，默认走免 Root 内核级 uinput 拟人触控（无 INJECTED 标记 + 随机落点 + 贝塞尔曲线），供 AI 助手稳健操作各类主流 App。")
+                        Text("供 Muse、OpenClaw 或任意 AI Agent 安全操控手机：默认启用免 Root 内核级 uinput 拟人触控（无 INJECTED 标记 + 随机落点 + 贝塞尔曲线）+ 虚拟机深度抹痕 + 视觉读屏。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -84,41 +84,53 @@ struct AgentAPIView: View {
                     }
                 }
 
-                // 当前路由目标与抗风控体检卡片
+                // 当前路由目标与防风控加固/体检卡片
                 let target = activeDefaultDeviceSummary
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
-                        Image(systemName: target.isPhysical ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                        Image(systemName: target.serial == nil ? "iphone.slash" : "checkmark.shield.fill")
                             .font(.title3)
-                            .foregroundColor(target.serial == nil ? .secondary : (target.isPhysical ? .green : .orange))
+                            .foregroundColor(target.serial == nil ? .secondary : .accentColor)
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text("默认路由设备：\(target.title)")
+                                Text("当前操控目标：\(target.title)")
                                     .font(.subheadline.bold())
                                 if target.serial != nil {
-                                    Text(target.isPhysical ? "真机低风险" : "模拟器高风险")
+                                    Text(target.isPhysical ? "物理真机" : "ARM64 虚拟机")
                                         .font(.caption2.bold())
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
-                                        .background((target.isPhysical ? Color.green : Color.orange).opacity(0.18), in: Capsule())
-                                        .foregroundColor(target.isPhysical ? .green : .orange)
+                                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                        .foregroundColor(.accentColor)
                                 }
                             }
-                            Text(
-                                target.isPhysical
-                                    ? "已连接物理真机：具备真实芯片、GPU、传感器与硬件证明链，配合内核拟人触控与视觉读屏，适合出行/电商/社交等强风控场景。"
-                                    : "当前仅检测到虚拟机（或未插真机）：若要让 AI 助手操作强风控主流 App，强烈建议 USB 插入一台不 Root 安卓真机，DroidBox 会自动无缝优先切换。"
-                            )
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            Text("已启用免 Root 内核级 uinput 拟人触控与手持传感器微抖；点击右侧可一键执行深度反检测抹痕或实时体检。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                         Spacer()
+
+                        if let vmCfg = target.vmConfig {
+                            Button {
+                                store.applyVMStealthHardeningNow(for: vmCfg)
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                    await MainActor.run {
+                                        runHealthAudit(serial: target.serial, isPhysical: false)
+                                    }
+                                }
+                            } label: {
+                                Label("一键深度抹痕", systemImage: "shield.lefthalf.filled")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(ui.isAuditing)
+                        }
 
                         Button {
                             runHealthAudit(serial: target.serial, isPhysical: target.isPhysical)
                         } label: {
-                            Label(ui.isAuditing ? "体检中..." : "防风控体检", systemImage: "stethoscope")
+                            Label(ui.isAuditing ? "体检中..." : "环境体检", systemImage: "stethoscope")
                         }
                         .buttonStyle(.bordered)
                         .disabled(target.serial == nil || ui.isAuditing)
@@ -129,7 +141,7 @@ struct AgentAPIView: View {
                         HStack {
                             Text("防风控评分：\(report.score) / 100 · \(report.grade)")
                                 .font(.caption.bold())
-                                .foregroundColor(report.score >= 80 ? .green : (report.score >= 55 ? .orange : .red))
+                                .foregroundColor(report.score >= 70 ? .green : (report.score >= 50 ? .orange : .red))
                             Spacer()
                             Text("触控通道：\(report.touchEngineTier)")
                                 .font(.caption2.monospaced())
@@ -161,8 +173,8 @@ struct AgentAPIView: View {
                     }
                 }
                 .padding(14)
-                .background((target.isPhysical ? Color.green : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke((target.isPhysical ? Color.green : Color.orange).opacity(0.24), lineWidth: 1))
+                .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor.opacity(0.22), lineWidth: 1))
 
                 // 配置与安全卡片
                 VStack(alignment: .leading, spacing: 12) {
@@ -189,8 +201,10 @@ struct AgentAPIView: View {
                         HStack(spacing: 18) {
                             Toggle("启用免 Root 内核拟人触控（uinput 无 INJECTED 标记 + 随机落点 + 贝塞尔曲线）", isOn: $server.humanizedInput)
                                 .font(.caption)
-                            Toggle("默认优先路由到已连接的物理真机", isOn: $server.preferPhysicalDevice)
-                                .font(.caption)
+                            if !store.physicalDevices.isEmpty {
+                                Toggle("默认优先路由到已连接的物理真机", isOn: $server.preferPhysicalDevice)
+                                    .font(.caption)
+                            }
                             Spacer()
                         }
                     }

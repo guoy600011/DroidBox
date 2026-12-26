@@ -266,9 +266,9 @@ final class AgentAPIServer: ObservableObject {
         - **服务地址**：`\(endpoint)`
         - **鉴权请求头**（所有 `/v1/*` 接口必填）：`Authorization: Bearer \(bearerToken)`
         - **风控与读屏核心策略（重要）**：
-          1. **真机优先**：先调用 `GET /v1/devices` 查看在线设备，优先选择 `kind: "physical_usb"` 或 `physical_wifi`（未传 `serial` 时接口也会自动优先路由到已连接真机）。可调用 `GET /v1/device-health` 查看风控体检评分。
-          2. **强风控 App 视觉优先**：操作出行、电商、社交等强风控 App 时，**优先使用 `GET /v1/screenshot?format=jpeg&maxWidth=720` 视觉读屏**，尽量少调或不调 `/v1/ui-tree`（避免高频拉起 `uiautomator` 增加自动化暴露特征）。
-          3. **内核级拟人触控已自动启用**：所有 `/v1/tap` 与 `/v1/swipe` 均自动通过免 Root 内核 `uinput` 触摸屏通道注入（正数 `deviceId`、无 `INJECTED` 标记），自带随机落点偏移、真实压感曲线、按压驻留与三次贝塞尔弧线滑动。建议每次点击间隔 1–3 秒，有元素框时可传 `bounds: [x1,y1,x2,y2]`。
+          1. **视觉读屏优先**：操作出行、电商、社交等强风控 App 时，**优先使用 `GET /v1/screenshot?format=jpeg&maxWidth=720` 视觉读屏**，尽量少调或不调 `/v1/ui-tree`（避免高频拉起 `uiautomator` 增加自动化暴露特征）。
+          2. **内核级拟人触控与环境抹痕已自动启用**：所有 `/v1/tap` 与 `/v1/swipe` 均自动通过免 Root 内核 `uinput` 触摸屏通道注入（正数 `deviceId`、无 `INJECTED` 标记），自带随机落点偏移、真实压感曲线、按压驻留、三次贝塞尔弧线滑动与触屏微震动。建议每次点击间隔 1–3 秒，有元素框时可传 `bounds: [x1,y1,x2,y2]`。
+          3. **环境自检与多设备选择**：可调用 `GET /v1/devices` 与 `GET /v1/device-health` 查看当前在线手机及环境体检评分（若有直连物理真机则默认优先路由）。
 
         ## 可用接口清单
         1. `GET /health` — 连通性检查（无需鉴权）
@@ -720,6 +720,10 @@ final class AgentAPIServer: ObservableObject {
             longPressMs: longPressMs,
             humanized: useHumanized
         )
+        if result.success && useHumanized && serial.hasPrefix("emulator-") {
+            let adbService = store?.adbService ?? ADBService()
+            Task { await adbService.emitTouchVibrationImpulse(serial: serial) }
+        }
         guard result.success else {
             return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": "Touch injection failed", "engine": result.engine]), "点击失败")
         }
@@ -756,6 +760,10 @@ final class AgentAPIServer: ObservableObject {
             durationMs: dur,
             humanized: useHumanized
         )
+        if result.success && useHumanized && serial.hasPrefix("emulator-") {
+            let adbService = store?.adbService ?? ADBService()
+            Task { await adbService.emitTouchVibrationImpulse(serial: serial) }
+        }
         guard result.success else {
             return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": "Swipe injection failed", "engine": result.engine]), "滑动失败")
         }

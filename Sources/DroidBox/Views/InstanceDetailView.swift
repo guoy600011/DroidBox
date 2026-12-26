@@ -354,6 +354,9 @@ struct InstanceDetailView: View {
             // 实用控制网格
             GroupBox("真机控制与国内优化工具箱") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 10)], spacing: 10) {
+                    toolButton("🛡 深度反检测抹痕", icon: "shield.lefthalf.filled", tint: .indigo) {
+                        store.applyVMStealthHardeningNow(for: config)
+                    }
                     toolButton("🛡 一键隐私权限防火墙", icon: "hand.raised.shield.fill", tint: .green) {
                         store.applyPrivacyFirewallNow(for: config)
                     }

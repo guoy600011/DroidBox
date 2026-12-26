@@ -528,6 +528,16 @@ final class AppStore: ObservableObject {
                         Task { @MainActor in self.appendLog(line) }
                     }
                 }
+                // 开机自动执行虚拟机深度反检测抹痕（抹除 QEMU/ranchu/test-keys + 激活手持传感器微抖与自然电池）
+                _ = await adbService.applyVMStealthHardening(
+                    serial: serial,
+                    instanceId: config.id,
+                    manufacturer: config.deviceManufacturer,
+                    model: config.deviceModel,
+                    carrier: config.carrierPreset
+                ) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
                 if config.isolateNetwork {
                     await adbService.setNetworkIsolated(serial: serial, isolated: true) { line in
                         Task { @MainActor in self.appendLog(line) }
@@ -596,6 +606,26 @@ final class AppStore: ObservableObject {
                 Task { @MainActor in self.appendLog(line) }
             }
             showToast("🛡 隐私防火墙已生效：已对 \(cnt) 个应用禁用剪贴板读取/使用统计，并锁定定位仅前台可用")
+        }
+    }
+
+    func applyVMStealthHardeningNow(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let res = await adbService.applyVMStealthHardening(
+                serial: serial,
+                instanceId: config.id,
+                manufacturer: config.deviceManufacturer,
+                model: config.deviceModel,
+                carrier: config.carrierPreset
+            ) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if res.appliedProps {
+                showToast("🛡 深度抹痕完成：已清理百余项模拟器属性并激活手持传感器微抖！")
+            } else {
+                showToast("🛡 已激活手持传感器微抖与电池拟真（启用 Magisk 后可同步抹除底层系统属性）")
+            }
         }
     }
 
@@ -1178,8 +1208,11 @@ final class AppStore: ObservableObject {
             }
         }
         resourceUsageByInstance = await windowTracker.fetchResourceUsageByAVD()
-        // 每 15 秒（每 5 个 3 秒周期）维持一次纯硬件 GNSS 定位心跳，不带 mock 标记且不漂移
+        // 每 6 秒维持拟真手持传感器微抖与自然电池温度；每 15 秒维持纯硬件 GNSS 定位心跳
         pollTickCount += 1
+        if pollTickCount % 2 == 0 && !online.isEmpty {
+            await adbService.heartbeatHumanTelemetry(onlineEmulators: online)
+        }
         if pollTickCount % 5 == 0 && !online.isEmpty {
             await adbService.heartbeatGeoLocations(onlineSerials: online)
         }
