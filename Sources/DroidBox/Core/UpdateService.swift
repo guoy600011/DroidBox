@@ -196,7 +196,9 @@ final class UpdateService: ObservableObject {
                 ])
             }
 
-            // 3. 启动独立脱离式原子替换脚本，并优雅退出当前进程以完成重启升级
+            // 3. 启动独立脱离式原子替换脚本，并强制退出当前进程以完成重启升级
+            // 注意：macOS 上窗口挂着 SwiftUI 模态 .sheet 时调用 NSApp.terminate(nil) 会被 AppKit 静默拦截，
+            // 前面已校验 runningVMCount == 0，直接关闭 sheet 后 exit(0) 可确保立即让出进程完成热替换重启
             state = .downloading(progress: 0.98, stage: "正在替换并重启到 v\(release.version)...")
             onLog("🚀 准备原子替换 \(targetAppURL.path) 并重启到 v\(release.version)...")
             try launchDetachedReplaceAndRestartScript(
@@ -206,8 +208,9 @@ final class UpdateService: ObservableObject {
                 cleanupRoot: updateRoot
             )
 
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            NSApp.terminate(nil)
+            showUpdateSheet = false
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            Foundation.exit(0)
         } catch {
             state = .failed("自动更新失败：\(error.localizedDescription)")
             onLog("❌ 自动更新失败：\(error.localizedDescription)")
@@ -413,13 +416,19 @@ final class UpdateService: ObservableObject {
         BACKUP_APP="${TARGET_APP}.bak_$$"
         CLEANUP_ROOT=\(shellQuote(cleanupRoot.path))
 
-        # 等待旧进程优雅退出（最多 8 秒）
-        for i in $(seq 1 40); do
+        # 等待旧进程退出（最多 3 秒），若仍未退出则主动终止确保后续 open 启动的是全新进程
+        for i in $(seq 1 15); do
           if ! kill -0 "$OLD_PID" 2>/dev/null; then
             break
           fi
           sleep 0.2
         done
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          kill -TERM "$OLD_PID" 2>/dev/null || true
+          sleep 0.6
+          kill -KILL "$OLD_PID" 2>/dev/null || true
+          sleep 0.3
+        fi
 
         # 原子替换并保留回滚保险
         if [ -d "$TARGET_APP" ]; then
@@ -429,7 +438,7 @@ final class UpdateService: ObservableObject {
         if mv "$NEW_APP" "$TARGET_APP"; then
           xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
           rm -rf "$BACKUP_APP" "$CLEANUP_ROOT"
-          open "$TARGET_APP"
+          open -n "$TARGET_APP"
         else
           # 失败自动回滚
           if [ -d "$BACKUP_APP" ] && [ ! -d "$TARGET_APP" ]; then
