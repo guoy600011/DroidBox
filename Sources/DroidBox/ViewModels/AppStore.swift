@@ -8,6 +8,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     case instances = "虚拟机实例"
     case appStore = "搜索安装 App"
     case traffic = "流量诊断与抓包"
+    case agentAPI = "AI 操控接口"
     case images = "系统镜像中心"
     case keymaps = "手游键鼠映射"
     case logs = "运行日志"
@@ -18,6 +19,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
         case .instances: return "iphone.gen3"
         case .appStore: return "magnifyingglass.circle.fill"
         case .traffic: return "waveform.path.ecg.rectangle"
+        case .agentAPI: return "cpu"
         case .images: return "arrow.down.circle"
         case .keymaps: return "gamecontroller"
         case .logs: return "terminal"
@@ -72,14 +74,20 @@ final class AppStore: ObservableObject {
     let keymapEngine = KeymapEngine()
     let overlayController = KeymapOverlayWindowController()
     let updateService = UpdateService()
+    let agentAPIServer = AgentAPIServer()
 
     private var statusPollTimer: Timer?
     private var pollTickCount = 0
     private var updateCancellable: AnyCancellable?
+    private var agentCancellable: AnyCancellable?
 
     init() {
         try? DroidBoxPaths.ensureDirectoriesExist()
+        agentAPIServer.bindStore(self)
         updateCancellable = updateService.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        agentCancellable = agentAPIServer.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         refreshToolchainStatus()

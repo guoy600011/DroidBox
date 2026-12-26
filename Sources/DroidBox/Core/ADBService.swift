@@ -590,27 +590,78 @@ final class ADBService {
         _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "keyevent", "\(keyCode)"])
     }
 
-    /// 将 Mac 端文本直接输入或同步至虚拟机剪贴板
-    func sendTextToDevice(serial: String, text: String, onLog: @escaping @Sendable (String) -> Void) async {
+    /// 将 Mac 端文本智能输入到手机（纯 ASCII 直输；含中文/Emoji 通过内置 clip_bridge.dex 写入 Android 系统剪贴板并自动粘贴！）
+    @discardableResult
+    func inputTextSmart(
+        serial: String,
+        text: String,
+        autoPasteUnicode: Bool = true,
+        onLog: @escaping @Sendable (String) -> Void
+    ) async -> String {
         let trimmed = text.trimmingCharacters(in: .newlines)
-        guard !trimmed.isEmpty else { return }
-        // 同时尝试写入剪贴板并直接输入 ASCII 字符（含中文时通过 cmd clipboard / base64 写入剪贴板方便粘贴）
-        let escapedForShell = trimmed.replacingOccurrences(of: "'", with: "'\\''")
-        _ = await ShellRunner.run(
-            executable: adb,
-            arguments: ["-s", serial, "shell", "cmd clipboard set text '\(escapedForShell)' 2>/dev/null || true"]
-        )
-        // 如果是纯可见 ASCII，直接输入到当前焦点输入框（非常方便填密码、验证码、网址）
+        guard !trimmed.isEmpty else { return "empty" }
+
+        // 1. 优先通过内置 3.2KB clip_bridge.dex 写入 Android 10~17 系统剪贴板（完整支持中文与 Emoji）
+        let clipOk = await writeClipboardViaBridge(serial: serial, text: trimmed)
+
+        // 2. 纯可见 ASCII 直接 `input text`；非 ASCII（中文/Emoji）在剪贴板写入成功后发 KEYCODE_PASTE (279)
         if trimmed.allSatisfy({ $0.isASCII && !$0.isNewline }) {
             let inputSafe = trimmed
                 .replacingOccurrences(of: " ", with: "%s")
                 .replacingOccurrences(of: "&", with: "\\&")
                 .replacingOccurrences(of: ";", with: "\\;")
+                .replacingOccurrences(of: "(", with: "\\(")
+                .replacingOccurrences(of: ")", with: "\\)")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "'", with: "\\'")
             _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "text", inputSafe])
-            onLog("⌨️ 已将文本发送到手机焦点输入框并同步剪贴板")
+            onLog("⌨️ 已将文本输入到手机焦点输入框并同步剪贴板")
+            return "ascii_direct"
+        } else if clipOk {
+            if autoPasteUnicode {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "keyevent", "279"])
+                onLog("⌨️ 已通过系统剪贴板将中文/Unicode 文本粘贴到焦点输入框")
+                return "clipboard_paste"
+            } else {
+                onLog("📋 已将中文文本写入手机系统剪贴板")
+                return "clipboard_only"
+            }
         } else {
-            onLog("📋 已同步中文文本到手机剪贴板（在手机输入框长按「粘贴」即可）")
+            onLog("⚠️ 剪贴板桥未就绪，未能写入非 ASCII 文本")
+            return "failed"
         }
+    }
+
+    /// 供控制台快捷发送文本使用
+    func sendTextToDevice(serial: String, text: String, onLog: @escaping @Sendable (String) -> Void) async {
+        _ = await inputTextSmart(serial: serial, text: text, autoPasteUnicode: true, onLog: onLog)
+    }
+
+    /// 推送内置 3.2KB clip_bridge.dex 并通过 app_process 调用 Android IClipboard 写入任意 UTF-8 文本
+    private func writeClipboardViaBridge(serial: String, text: String) async -> Bool {
+        guard let dexURL = locateClipBridgeDex() else { return false }
+        let remoteDex = "/data/local/tmp/clip_bridge.dex"
+        let check = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "[ -f \(remoteDex) ] && echo YES || echo NO"])
+        if !check.stdout.contains("YES") {
+            let push = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "push", dexURL.path, remoteDex])
+            if !push.isSuccess { return false }
+        }
+        let b64 = Data(text.utf8).base64EncodedString()
+        let res = await ShellRunner.run(
+            executable: adb,
+            arguments: ["-s", serial, "shell", "CLASSPATH=\(remoteDex) app_process / com.droidbox.home.ClipBridge '\(b64)'"]
+        )
+        return res.isSuccess && res.stdout.contains("CLIP_OK")
+    }
+
+    private func locateClipBridgeDex() -> URL? {
+        if let bundled = Bundle.main.url(forResource: "clip_bridge", withExtension: "dex") {
+            return bundled
+        }
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/clip_bridge.dex")
+        return FileManager.default.fileExists(atPath: cwdURL.path) ? cwdURL : nil
     }
 
     /// 模拟真实手机“摇一摇”（发送三轴加速度脉冲）

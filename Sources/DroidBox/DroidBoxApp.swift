@@ -194,7 +194,8 @@ final class DroidBoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             serialsToClean.insert(activeSerial)
         }
 
-        // 1. 先停本地抓包代理并还原手机代理设置，防止下次开机断网
+        // 1. 先停本地 AI 控制接口、本地抓包代理并还原手机代理设置，防止下次开机断网
+        store?.agentAPIServer.stop()
         store?.trafficInspector.terminateProxySynchronously()
         for serial in serialsToClean {
             runQuickADB(arguments: ["-s", serial, "shell", "settings put global http_proxy :0; settings delete global http_proxy"])

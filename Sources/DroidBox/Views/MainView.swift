@@ -210,6 +210,8 @@ struct MainView: View {
                             AppSearchView()
                         case .traffic:
                             TrafficInspectorView(inspector: store.trafficInspector)
+                        case .agentAPI:
+                            AgentAPIView(server: store.agentAPIServer)
                         case .images:
                             ImageManagerView()
                         case .keymaps:

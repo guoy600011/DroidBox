@@ -453,8 +453,15 @@ final class EmulatorManager {
             return
         }
 
+        // 优先使用正规签名的 DroidBoxDisplay.app 封装体启动（带 CFBundleIdentifier=com.droidbox.display），
+        // 避免裸命令行 scrcpy 窗口在 macOS 上被录屏/自动化工具拦截
+        let displayExecURL = DroidBoxPaths.ensureScrcpyDisplayAppBundle() ?? DroidBoxPaths.scrcpyBinaryPath
+        let displayServerPath = FileManager.default.fileExists(atPath: DroidBoxPaths.scrcpyDisplayAppServerURL.path)
+            ? DroidBoxPaths.scrcpyDisplayAppServerURL.path
+            : DroidBoxPaths.scrcpyServerPath.path
+
         let proc = Process()
-        proc.executableURL = DroidBoxPaths.scrcpyBinaryPath
+        proc.executableURL = displayExecURL
         proc.arguments = [
             "-s", serial,
             "--window-title", "\(config.displayName) - DroidBox",
@@ -466,7 +473,7 @@ final class EmulatorManager {
         ]
         var env = DroidBoxPaths.baseEnvironment()
         env["ADB"] = DroidBoxPaths.adbPath.path
-        env["SCRCPY_SERVER_PATH"] = DroidBoxPaths.scrcpyServerPath.path
+        env["SCRCPY_SERVER_PATH"] = displayServerPath
         proc.environment = env
 
         let errPipe = Pipe()

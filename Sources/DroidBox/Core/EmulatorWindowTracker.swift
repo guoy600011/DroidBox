@@ -32,9 +32,12 @@ final class EmulatorWindowTracker {
             else { continue }
 
             let title = (info[kCGWindowName as String] as? String) ?? ""
-            let isTarget = owner.lowercased().contains("scrcpy") ||
-                           owner.lowercased().contains("qemu") ||
-                           owner.lowercased().contains("emulator") ||
+            let ownerLower = owner.lowercased()
+            let isTarget = ownerLower.contains("scrcpy") ||
+                           ownerLower.contains("droidbox phone") ||
+                           ownerLower.contains("droidboxdisplay") ||
+                           ownerLower.contains("qemu") ||
+                           ownerLower.contains("emulator") ||
                            title.lowercased().contains("android emulator") ||
                            title.contains("- DroidBox")
 
@@ -91,9 +94,12 @@ final class EmulatorWindowTracker {
             else { continue }
 
             let title = (info[kCGWindowName as String] as? String) ?? ""
-            let isTarget = owner.lowercased().contains("scrcpy") ||
-                           owner.lowercased().contains("qemu") ||
-                           owner.lowercased().contains("emulator") ||
+            let ownerLower = owner.lowercased()
+            let isTarget = ownerLower.contains("scrcpy") ||
+                           ownerLower.contains("droidbox phone") ||
+                           ownerLower.contains("droidboxdisplay") ||
+                           ownerLower.contains("qemu") ||
+                           ownerLower.contains("emulator") ||
                            title.lowercased().contains("android emulator") ||
                            title.contains("- DroidBox")
             guard isTarget && cgRect.width >= 260 && cgRect.height >= 260 else { continue }

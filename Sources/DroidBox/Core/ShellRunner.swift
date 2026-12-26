@@ -31,13 +31,120 @@ struct DroidBoxPaths {
     static var emulatorBinaryPath: URL { emulatorDir.appendingPathComponent("emulator") }
     static var scrcpyBinaryPath: URL { scrcpyDir.appendingPathComponent("scrcpy") }
     static var scrcpyServerPath: URL { scrcpyDir.appendingPathComponent("scrcpy-server") }
+    static var scrcpyDisplayAppURL: URL { scrcpyDir.appendingPathComponent("DroidBoxDisplay.app", isDirectory: true) }
+    static var scrcpyDisplayAppExecURL: URL { scrcpyDisplayAppURL.appendingPathComponent("Contents/MacOS/DroidBoxDisplay") }
+    static var scrcpyDisplayAppServerURL: URL { scrcpyDisplayAppURL.appendingPathComponent("Contents/Resources/scrcpy-server") }
     static var magiskApkPath: URL { rootKitsDir.appendingPathComponent("Magisk.apk") }
     static func magiskRamdiskPath(apiVersion: String) -> URL {
         rootKitsDir.appendingPathComponent("ramdisk_magisk_\(apiVersion).img")
     }
     static var hasCleanDisplayEngine: Bool {
-        FileManager.default.isExecutableFile(atPath: scrcpyBinaryPath.path) &&
-        FileManager.default.fileExists(atPath: scrcpyServerPath.path)
+        let fm = FileManager.default
+        let hasRaw = fm.isExecutableFile(atPath: scrcpyBinaryPath.path) &&
+                     fm.fileExists(atPath: scrcpyServerPath.path)
+        let hasBundled = fm.isExecutableFile(atPath: scrcpyDisplayAppExecURL.path) &&
+                         fm.fileExists(atPath: scrcpyDisplayAppServerURL.path)
+        return hasRaw || hasBundled
+    }
+
+    /// 将命令行版 scrcpy 自动封装为带有正规 CFBundleIdentifier (com.droidbox.display) 与代码签名的 macOS .app，
+    /// 彻底解决 macOS 15+ 截屏/辅助功能工具拦截裸 CLI 窗口（报「应用身份或隐私状态变化」）的问题
+    @discardableResult
+    static func ensureScrcpyDisplayAppBundle() -> URL? {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: scrcpyBinaryPath.path),
+              fm.fileExists(atPath: scrcpyServerPath.path) else {
+            return fm.isExecutableFile(atPath: scrcpyDisplayAppExecURL.path) ? scrcpyDisplayAppExecURL : nil
+        }
+
+        let appURL = scrcpyDisplayAppURL
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        let execURL = scrcpyDisplayAppExecURL
+        let serverURL = scrcpyDisplayAppServerURL
+
+        // 若已封装且与源 scrcpy 二进制大小一致且存在签名目录，直接复用
+        let sigDir = appURL.appendingPathComponent("Contents/_CodeSignature")
+        if fm.isExecutableFile(atPath: execURL.path),
+           fm.fileExists(atPath: plistURL.path),
+           fm.fileExists(atPath: serverURL.path),
+           fm.fileExists(atPath: sigDir.path) {
+            let srcSize = (try? fm.attributesOfItem(atPath: scrcpyBinaryPath.path)[.size] as? NSNumber)?.int64Value ?? -1
+            let dstSize = (try? fm.attributesOfItem(atPath: execURL.path)[.size] as? NSNumber)?.int64Value ?? -2
+            if srcSize == dstSize && srcSize > 0 {
+                return execURL
+            }
+        }
+
+        do {
+            try? fm.removeItem(at: appURL)
+            try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+
+            try fm.copyItem(at: scrcpyBinaryPath, to: execURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+            try fm.copyItem(at: scrcpyServerPath, to: serverURL)
+
+            if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+                try? fm.copyItem(at: iconURL, to: resDir.appendingPathComponent("AppIcon.icns"))
+            }
+
+            let plistContent = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>CFBundleDevelopmentRegion</key>
+                <string>zh_CN</string>
+                <key>CFBundleExecutable</key>
+                <string>DroidBoxDisplay</string>
+                <key>CFBundleIconFile</key>
+                <string>AppIcon</string>
+                <key>CFBundleIdentifier</key>
+                <string>com.droidbox.display</string>
+                <key>CFBundleInfoDictionaryVersion</key>
+                <string>6.0</string>
+                <key>CFBundleName</key>
+                <string>DroidBox Phone</string>
+                <key>CFBundleDisplayName</key>
+                <string>DroidBox Phone</string>
+                <key>CFBundlePackageType</key>
+                <string>APPL</string>
+                <key>CFBundleShortVersionString</key>
+                <string>1.4.0</string>
+                <key>CFBundleVersion</key>
+                <string>140</string>
+                <key>LSMinimumSystemVersion</key>
+                <string>14.0</string>
+                <key>NSHighResolutionCapable</key>
+                <true/>
+            </dict>
+            </plist>
+            """
+            try plistContent.write(to: plistURL, atomically: true, encoding: .utf8)
+
+            // 绑定 Info.plist 并进行标准本地 Ad-Hoc 代码签名
+            let sign = Process()
+            sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            sign.arguments = ["--force", "--deep", "--sign", "-", appURL.path]
+            sign.standardOutput = Pipe()
+            sign.standardError = Pipe()
+            try sign.run()
+            sign.waitUntilExit()
+
+            let xattr = Process()
+            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattr.arguments = ["-dr", "com.apple.quarantine", appURL.path]
+            xattr.standardOutput = Pipe()
+            xattr.standardError = Pipe()
+            try? xattr.run()
+            xattr.waitUntilExit()
+
+            return fm.isExecutableFile(atPath: execURL.path) ? execURL : scrcpyBinaryPath
+        } catch {
+            return scrcpyBinaryPath
+        }
     }
 
     /// 自动查找便携版 JDK 的 JAVA_HOME（优先 DroidBox 内置，其次系统已安装）

@@ -31,6 +31,9 @@ fi
 if [ -f "$PROJECT_DIR/Resources/traffic_proxy.mjs" ]; then
     cp "$PROJECT_DIR/Resources/traffic_proxy.mjs" "$APP_BUNDLE/Contents/Resources/traffic_proxy.mjs"
 fi
+if [ -f "$PROJECT_DIR/Resources/clip_bridge.dex" ]; then
+    cp "$PROJECT_DIR/Resources/clip_bridge.dex" "$APP_BUNDLE/Contents/Resources/clip_bridge.dex"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,9 +57,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.1</string>
+    <string>1.4.0</string>
     <key>CFBundleVersion</key>
-    <string>131</string>
+    <string>140</string>
     <key>DroidBoxGitHubRepo</key>
     <string>https://github.com/guoy600011/DroidBox</string>
     <key>LSMinimumSystemVersion</key>

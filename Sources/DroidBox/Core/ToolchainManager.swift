@@ -602,6 +602,7 @@ final class ToolchainManager {
         try fm.moveItem(at: srcDir, to: DroidBoxPaths.scrcpyDir)
         _ = await ShellRunner.run(executable: "/bin/chmod", arguments: ["+x", DroidBoxPaths.scrcpyBinaryPath.path])
         _ = await ShellRunner.run(executable: "/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", DroidBoxPaths.scrcpyDir.path])
+        _ = DroidBoxPaths.ensureScrcpyDisplayAppBundle()
 
         guard DroidBoxPaths.hasCleanDisplayEngine else {
             throw NSError(domain: "DroidBox", code: 122, userInfo: [NSLocalizedDescriptionKey: "安装校验失败：未在解压目录找到 scrcpy 或 scrcpy-server"])

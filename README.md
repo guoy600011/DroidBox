@@ -30,9 +30,13 @@
 5. **低延迟手游键鼠映射**
    - 直连虚拟机控制台 TCP 端口发送原生 Linux MT-B 多指触控协议，支持 **WASD 8 方向平滑走位 + 多技能并发 + 连点器**，内置原生透明悬浮摆键层。
 
-6. **自动检查更新 + 可选增强扩展 + 内置问题反馈**
+6. **本地 AI Agent 双模操控接口（默认关闭 · 强 Token 鉴权）**
+   - 专为 AI 助手（Muse、OpenClaw、MCP、自定义自动化脚本）打造：左侧「AI 操控接口」页可一键开关服务，默认仅绑定 `127.0.0.1` 并自动生成 64 位随机 Bearer Token（支持可选局域网绑定、实时审计日志与一键复制接入文档）。
+   - **双模协同**：主控走原生 `uiautomator` 控件结构树（`GET /v1/ui-tree`，附带每个按钮中心坐标，后台操作不抢鼠标），复杂页面无缝切高清视觉截图（`GET /v1/screenshot`，支持 PNG/JPEG/Base64 压缩且免 macOS 录屏权限）；内置 3.2KB 纯反射 `clip_bridge.dex`（源码见 `DroidHome/src/com/droidbox/home/ClipBridge.java`）实现 Android 10–17 原生中文与 Emoji 输入。
+
+7. **自动检查更新 + 可选增强扩展 + 内置问题反馈**
    - **GitHub Releases 自动更新**：启动时静默检测新版本（也支持菜单栏或左下角版本号手动检查），支持 SHA256 完整性校验、运行中虚拟机保护、原子替换与自动重启升级。
-   - **可选增强扩展一键安装**（位于「系统镜像中心」）：按需从上游官方 GitHub Releases 实时拉取 **scrcpy**（无侧栏纯净手机窗口，Apache-2.0）与 **Magisk**（`topjohnwu/Magisk`，GPLv3，借助运行中虚拟机自动修补对应 API 内核 `ramdisk` 并保留原版备份），不向本仓库预捆绑第三方二进制。
+   - **可选增强扩展一键安装**（位于「系统镜像中心」）：按需从上游官方 GitHub Releases 实时拉取 **scrcpy**（自动封装为正规签名的 `DroidBoxDisplay.app` / `com.droidbox.display`，消除 macOS 录屏与视觉工具拦截）与 **Magisk**（`topjohnwu/Magisk`，GPLv3，自动修补对应 API 内核 `ramdisk` 并保留原版备份）。
    - **问题反馈与脱敏日志打包**：应用左下角「问题反馈 / 上传日志」（及菜单栏 `帮助 → 问题反馈与上传日志…`）可一键收集环境信息、应用日志、ADB/logcat 与可选截图，**自动脱敏本机用户名与凭据**并生成 `.zip` 诊断包，直达 GitHub Issues 提交。
 
 ---
@@ -49,7 +53,7 @@
 
 ### 方式一：下载预编译 Release（推荐）
 
-1. 前往 [Releases](https://github.com/guoy600011/DroidBox/releases) 下载最新 `DroidBox-v1.3.0-arm64.zip`。
+1. 前往 [Releases](https://github.com/guoy600011/DroidBox/releases/latest) 下载最新 `DroidBox-v*-arm64.zip`（如 `DroidBox-v1.4.0-arm64.zip`）。
 2. 解压后将 `DroidBox.app` 拖入 `/Applications/`（应用程序）目录。
 3. 由于本开源项目采用本地 Ad-Hoc 签名（未购置 Apple Developer 商业公证证书），首次打开前请在终端执行一次以下命令解除 macOS 隔离标记：
    ```zsh
