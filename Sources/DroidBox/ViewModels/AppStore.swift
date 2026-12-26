@@ -1,0 +1,924 @@
+import Foundation
+import SwiftUI
+import AppKit
+import Combine
+
+/// 导航模块页签
+enum SidebarTab: String, CaseIterable, Identifiable {
+    case instances = "虚拟机实例"
+    case appStore = "搜索安装 App"
+    case traffic = "流量诊断与抓包"
+    case images = "系统镜像中心"
+    case keymaps = "手游键鼠映射"
+    case logs = "运行日志"
+
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .instances: return "iphone.gen3"
+        case .appStore: return "magnifyingglass.circle.fill"
+        case .traffic: return "waveform.path.ecg.rectangle"
+        case .images: return "arrow.down.circle"
+        case .keymaps: return "gamecontroller"
+        case .logs: return "terminal"
+        }
+    }
+}
+
+/// 全局应用状态管理器（单向数据流，运行在主线程）
+@MainActor
+final class AppStore: ObservableObject {
+    @Published var selectedTab: SidebarTab = .instances
+    @Published var toolchainStatus = ToolchainStatus()
+    @Published var instances: [VMInstanceConfig] = []
+    @Published var selectedInstanceId: String?
+    @Published var runtimeStates: [String: VMRuntimeState] = [:]
+    @Published var snapshotsByInstance: [String: [VMSnapshotInfo]] = [:]
+    @Published var installedAppsByInstance: [String: [ADBService.InstalledAppInfo]] = [:]
+    @Published var resourceUsageByInstance: [String: EmulatorWindowTracker.VMResourceUsage] = [:]
+    @Published var recordingInstances: Set<String> = []
+    @Published var syncKeymapToAllRunning: Bool = false
+
+    // 安装/下载任务进度与国内免梯直连通道
+    @Published var downloadMirrorMode: DownloadMirrorMode = .chinaDirect
+    @Published var isInstallingToolchain = false
+    @Published var installProgress: Double = 0
+    @Published var installStageText: String = ""
+    @Published var downloadingImagePackages: Set<String> = []
+    @Published var installingAppPackages: Set<String> = []
+    @Published var appInstallStatusText: [String: String] = [:]
+    @Published var isBusyOperation = false
+    @Published var toastMessage: String?
+    @Published var showFeedbackSheet = false
+    @Published var isInstallingScrcpy = false
+    @Published var isInstallingMagisk = false
+    @Published var magiskInstallStageText = ""
+
+    // 键鼠映射方案与状态
+    @Published var keymapProfiles: [KeymapProfile] = []
+    @Published var selectedKeymapProfileId: String = "preset_moba"
+    @Published var keymapTargetInstanceId: String?
+    @Published var showOverlayHUD: Bool = true
+
+    // 实时日志缓冲
+    @Published var logs: [String] = []
+
+    let toolchainManager = ToolchainManager()
+    let emulatorManager = EmulatorManager()
+    let adbService = ADBService()
+    let appStoreService = AppStoreService()
+    let trafficInspector = TrafficInspectorService()
+    let windowTracker = EmulatorWindowTracker()
+    let keymapEngine = KeymapEngine()
+    let overlayController = KeymapOverlayWindowController()
+    let updateService = UpdateService()
+
+    private var statusPollTimer: Timer?
+    private var pollTickCount = 0
+    private var updateCancellable: AnyCancellable?
+
+    init() {
+        try? DroidBoxPaths.ensureDirectoriesExist()
+        updateCancellable = updateService.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        refreshToolchainStatus()
+        reloadInstances()
+        loadKeymapProfiles()
+        setupKeymapOverlayBinding()
+        startPolling()
+        updateService.checkForUpdatesInBackground { line in
+            Task { @MainActor in self.appendLog(line) }
+        }
+    }
+
+    var selectedInstance: VMInstanceConfig? {
+        guard let id = selectedInstanceId else { return instances.first }
+        return instances.first(where: { $0.id == id }) ?? instances.first
+    }
+
+    var selectedKeymapProfile: KeymapProfile {
+        keymapProfiles.first(where: { $0.id == selectedKeymapProfileId }) ?? KeymapProfile.builtInPresets[0]
+    }
+
+    // MARK: - 日志与提示
+
+    func appendLog(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let line = "[\(formatter.string(from: Date()))] \(message)"
+        logs.append(line)
+        if logs.count > 600 {
+            logs.removeFirst(logs.count - 600)
+        }
+    }
+
+    func showToast(_ msg: String) {
+        toastMessage = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if self.toastMessage == msg {
+                self.toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - 工具链与镜像管理
+
+    func refreshToolchainStatus() {
+        toolchainStatus = toolchainManager.inspectStatus()
+    }
+
+    /// 一键完整初始化：安装便携 JDK 21 + 命令行工具 + ARM64 虚拟化引擎 + 最新 Android 17 纯净中文镜像（并自动创建首台真机实例）
+    func runOneClickSetup(includeDefaultAndroid17: Bool = true) {
+        guard !isInstallingToolchain else { return }
+        isInstallingToolchain = true
+        installProgress = 0.02
+        installStageText = "准备初始化环境..."
+        appendLog("====== 开始一键部署 DroidBox 原生 ARM64 虚拟机环境 ======")
+
+        Task {
+            do {
+                try await toolchainManager.installCoreToolchain(
+                    mirrorMode: downloadMirrorMode,
+                    onProgress: { progress, text in
+                        Task { @MainActor in
+                            self.installProgress = includeDefaultAndroid17 ? progress * 0.55 : progress
+                            self.installStageText = text
+                        }
+                    },
+                    onLog: { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                )
+                refreshToolchainStatus()
+
+                if includeDefaultAndroid17 {
+                    let defaultImg = AndroidSystemImageItem.catalog[0]
+                    if !toolchainStatus.installedImages.contains(defaultImg.sdkPackage) {
+                        installProgress = 0.60
+                        installStageText = "正在通过\(downloadMirrorMode == .chinaDirect ? "腾讯云国内直连" : "官方源")下载最新 \(defaultImg.shortLabel) (约 1.1GB)..."
+                        try await toolchainManager.installSystemImage(
+                            sdkPackage: defaultImg.sdkPackage,
+                            mirrorMode: downloadMirrorMode
+                        ) { line in
+                            Task { @MainActor in self.appendLog(line) }
+                        }
+                        refreshToolchainStatus()
+                    }
+                    if instances.isEmpty {
+                        installProgress = 0.92
+                        installStageText = "正在自动创建首台 Android 17 真机手机实例..."
+                        let config = VMInstanceConfig.makeDefault(
+                            displayName: "主力真机 (Android 17 纯净版)",
+                            image: defaultImg,
+                            preset: .flagshipPhone
+                        )
+                        try await emulatorManager.createInstance(config) { line in
+                            Task { @MainActor in self.appendLog(line) }
+                        }
+                        reloadInstances()
+                        selectedInstanceId = config.id
+                    }
+                }
+
+                installProgress = 1.0
+                installStageText = "全部就绪！现在即可点击启动虚拟机"
+                showToast("✅ 环境部署完成，已准备好最新 Android 17 纯净真机！")
+            } catch {
+                appendLog("❌ 初始化失败：\(error.localizedDescription)")
+                installStageText = "初始化失败：\(error.localizedDescription)"
+                showToast("初始化失败，请查看运行日志")
+            }
+            isInstallingToolchain = false
+            refreshToolchainStatus()
+        }
+    }
+
+    func downloadSystemImage(_ image: AndroidSystemImageItem) {
+        guard toolchainStatus.isCoreReady else {
+            showToast("请先完成核心引擎一键安装")
+            return
+        }
+        guard !downloadingImagePackages.contains(image.sdkPackage) else { return }
+        downloadingImagePackages.insert(image.sdkPackage)
+        Task {
+            do {
+                try await toolchainManager.installSystemImage(
+                    sdkPackage: image.sdkPackage,
+                    mirrorMode: downloadMirrorMode
+                ) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                showToast("✅ 已下载：\(image.shortLabel)")
+            } catch {
+                appendLog("❌ 镜像下载失败：\(error.localizedDescription)")
+                showToast("镜像下载失败，请查看日志")
+            }
+            downloadingImagePackages.remove(image.sdkPackage)
+            refreshToolchainStatus()
+        }
+    }
+
+    func removeSystemImage(_ image: AndroidSystemImageItem) {
+        Task {
+            do {
+                try await toolchainManager.uninstallSystemImage(sdkPackage: image.sdkPackage) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                showToast("已卸载镜像：\(image.shortLabel)")
+            } catch {
+                appendLog("❌ 卸载失败：\(error.localizedDescription)")
+            }
+            refreshToolchainStatus()
+        }
+    }
+
+    // MARK: - 软件自动更新 & 可选增强扩展（scrcpy / Magisk）
+
+    func checkForUpdates(userInitiated: Bool) {
+        Task {
+            await updateService.checkForUpdates(userInitiated: userInitiated) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+        }
+    }
+
+    func installScrcpy() {
+        guard !isInstallingScrcpy else { return }
+        isInstallingScrcpy = true
+        Task {
+            defer { self.isInstallingScrcpy = false }
+            do {
+                try await toolchainManager.installCleanDisplayEngine { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                refreshToolchainStatus()
+                showToast("✅ scrcpy 纯净无侧栏引擎已安装（下次启动虚拟机生效）")
+            } catch {
+                appendLog("❌ 安装 scrcpy 失败：\(error.localizedDescription)")
+                showToast("安装 scrcpy 失败，请查看运行日志")
+            }
+        }
+    }
+
+    func uninstallScrcpy() {
+        do {
+            try toolchainManager.uninstallCleanDisplayEngine { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            refreshToolchainStatus()
+            showToast("已移除 scrcpy，将使用原生模拟器窗口")
+        } catch {
+            appendLog("❌ 卸载 scrcpy 失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 按需下载官方 Magisk 并为指定运行中实例自动修补对应系统镜像的 ramdisk
+    func installAndPatchMagisk(for config: VMInstanceConfig? = nil) {
+        guard !isInstallingMagisk else { return }
+        isInstallingMagisk = true
+        magiskInstallStageText = "准备拉取官方 Magisk..."
+
+        // 优先使用传入的实例，否则自动寻找第一台正在运行的非 PlayStore 实例
+        let candidate: (VMInstanceConfig, String)? = {
+            if let cfg = config, let serial = runtimeStates[cfg.id]?.serial, !cfg.systemImagePackage.contains("playstore") {
+                return (cfg, serial)
+            }
+            for inst in instances where !inst.systemImagePackage.contains("playstore") {
+                if let serial = runtimeStates[inst.id]?.serial {
+                    return (inst, serial)
+                }
+            }
+            return nil
+        }()
+
+        Task {
+            defer {
+                self.isInstallingMagisk = false
+                self.magiskInstallStageText = ""
+                self.refreshToolchainStatus()
+            }
+            do {
+                if let (targetConfig, serial) = candidate {
+                    magiskInstallStageText = "正在下载官方 Magisk 并修补 \(targetConfig.displayName) 内核..."
+                    _ = try await toolchainManager.patchRamdiskWithMagisk(for: targetConfig, runningSerial: serial) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    var updated = targetConfig
+                    updated.enableMagiskRoot = true
+                    updateInstanceConfig(updated)
+                    showToast("✅ Magisk 内核修补完成并已为「\(targetConfig.displayName)」开启，请重启虚拟机生效！")
+                } else {
+                    magiskInstallStageText = "正在从 GitHub 下载官方 Magisk.apk..."
+                    let tag = try await toolchainManager.downloadOfficialMagisk { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    showToast("✅ 已下载官方 Magisk \(tag)！请先启动一台非 PlayStore 虚拟机后再点一次自动修补内核")
+                }
+            } catch {
+                appendLog("❌ Magisk 安装/修补失败：\(error.localizedDescription)")
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - 虚拟机实例管理
+
+    func reloadInstances() {
+        instances = emulatorManager.loadAllConfigs()
+        if selectedInstanceId == nil || !instances.contains(where: { $0.id == selectedInstanceId }) {
+            selectedInstanceId = instances.first?.id
+        }
+    }
+
+    func createInstance(_ config: VMInstanceConfig) async -> Bool {
+        isBusyOperation = true
+        defer { isBusyOperation = false }
+        do {
+            try await emulatorManager.createInstance(config) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            reloadInstances()
+            selectedInstanceId = config.id
+            showToast("✅ 已创建真机实例「\(config.displayName)」")
+            return true
+        } catch {
+            appendLog("❌ 创建实例失败：\(error.localizedDescription)")
+            showToast("创建失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func updateInstanceConfig(_ config: VMInstanceConfig) {
+        do {
+            try emulatorManager.saveConfig(config)
+            if let idx = instances.firstIndex(where: { $0.id == config.id }) {
+                instances[idx] = config
+            }
+            showToast("配置已保存（下次启动生效）")
+        } catch {
+            appendLog("❌ 保存配置失败：\(error.localizedDescription)")
+        }
+    }
+
+    func cloneInstance(_ source: VMInstanceConfig) {
+        guard !(runtimeStates[source.id]?.isRunning ?? false) else {
+            showToast("请先停止该虚拟机再进行克隆")
+            return
+        }
+        isBusyOperation = true
+        Task {
+            defer { self.isBusyOperation = false }
+            do {
+                let cloned = try await emulatorManager.cloneInstance(
+                    source: source,
+                    newDisplayName: "\(source.displayName) - 分身"
+                ) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                reloadInstances()
+                selectedInstanceId = cloned.id
+                showToast("✅ 多开克隆完成：\(cloned.displayName)")
+            } catch {
+                appendLog("❌ 克隆失败：\(error.localizedDescription)")
+                showToast("克隆失败，请查看日志")
+            }
+        }
+    }
+
+    func deleteInstance(_ config: VMInstanceConfig) {
+        guard !(runtimeStates[config.id]?.isRunning ?? false) else {
+            showToast("请先关闭正在运行的虚拟机")
+            return
+        }
+        do {
+            try emulatorManager.deleteInstance(id: config.id) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            reloadInstances()
+            showToast("已删除实例「\(config.displayName)」")
+        } catch {
+            appendLog("❌ 删除失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 启停与开机自动国内优化
+
+    func startInstance(_ config: VMInstanceConfig, sandboxMode: Bool = false, coldBoot: Bool = false) {
+        guard toolchainStatus.isCoreReady else {
+            showToast("核心引擎尚未安装，请先点击顶部一键初始化")
+            return
+        }
+        if runtimeStates[config.id]?.isRunning == true || runtimeStates[config.id]?.isBusy == true {
+            return
+        }
+
+        runtimeStates[config.id] = .starting
+        Task {
+            let onlineSerials = await adbService.listOnlineEmulators()
+            let usedPorts = Set(onlineSerials.compactMap { Int($0.replacingOccurrences(of: "emulator-", with: "")) })
+            let port = emulatorManager.allocateFreePort(existingOnlinePorts: usedPorts)
+            let serial = "emulator-\(port)"
+
+            do {
+                try emulatorManager.launchInstance(
+                    config,
+                    port: port,
+                    sandboxMode: sandboxMode,
+                    coldBoot: coldBoot,
+                    onLog: { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    },
+                    onTerminate: { exitCode in
+                        Task { @MainActor in
+                            self.runtimeStates[config.id] = .stopped
+                            self.appendLog("⏹ 实例「\(config.displayName)」已关闭 (退出码 \(exitCode))")
+                            if self.keymapTargetInstanceId == config.id {
+                                self.stopKeymap()
+                            }
+                        }
+                    }
+                )
+
+                runtimeStates[config.id] = .running(consolePort: port, serial: serial, sandboxMode: sandboxMode)
+
+                // 等待系统完全开机后，弹出纯净无侧栏手机画面并自动执行国内优化与沙箱断网策略
+                let booted = await adbService.waitForBoot(serial: serial, timeoutSeconds: 120)
+                guard booted, runtimeStates[config.id]?.isRunning == true else { return }
+
+                appendLog("🎉 「\(config.displayName)」系统已就绪 (\(serial))")
+                emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                if config.enableChinaLocalization {
+                    _ = await adbService.applyChinaLocalization(serial: serial, carrier: config.carrierPreset) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                } else {
+                    _ = await adbService.applyCarrierPreset(serial: serial, carrier: config.carrierPreset) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                }
+                if config.isolateNetwork {
+                    await adbService.setNetworkIsolated(serial: serial, isolated: true) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                }
+                await refreshSnapshots(for: config)
+            } catch {
+                runtimeStates[config.id] = .stopped
+                appendLog("❌ 启动失败：\(error.localizedDescription)")
+                showToast("启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func openCleanDisplay(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
+            Task { @MainActor in self.appendLog(line) }
+        }
+    }
+
+    func stopInstance(_ config: VMInstanceConfig) {
+        guard let state = runtimeStates[config.id], state.isRunning else { return }
+        let serial = state.serial
+        runtimeStates[config.id] = .stopping
+        if keymapTargetInstanceId == config.id {
+            stopKeymap()
+        }
+        Task {
+            await emulatorManager.stopInstance(id: config.id, serial: serial)
+            runtimeStates[config.id] = .stopped
+        }
+    }
+
+    // MARK: - ADB 工具操作（Root / APK / 文件 / 沙箱 / 定位 / 手机身份校验 / 快照）
+
+    func enableRoot(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let ok = await adbService.enableRoot(serial: serial) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            showToast(ok ? "🔓 已获取 ADB Root 权限" : "当前镜像不支持 Root（请使用纯净 AOSP 或 Google APIs 镜像）")
+        }
+    }
+
+    func applyChinaLocalizationNow(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            _ = await adbService.applyChinaLocalization(serial: serial, carrier: config.carrierPreset) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            showToast("🇨🇳 已应用简体中文、\(config.carrierPreset.operatorName)与国内网络优化")
+        }
+    }
+
+    func applyPrivacyFirewallNow(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let cnt = await adbService.applyPrivacyFirewall(serial: serial) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            showToast("🛡 隐私防火墙已生效：已对 \(cnt) 个应用禁用剪贴板读取/使用统计，并锁定定位仅前台可用")
+        }
+    }
+
+    func switchCarrierNow(for config: VMInstanceConfig, carrier: CarrierPreset) {
+        var updated = config
+        updated.carrierPreset = carrier
+        updateInstanceConfig(updated)
+        if let serial = runtimeStates[config.id]?.serial {
+            Task {
+                _ = await adbService.applyCarrierPreset(serial: serial, carrier: carrier) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                showToast("📶 已写入虚拟 SIM 卡：\(carrier.operatorName) (\(carrier.numericCode))，请关闭并重启虚拟机使基带/状态栏生效")
+            }
+        } else {
+            showToast("📶 已配置虚拟 SIM 卡：\(carrier.operatorName) (\(carrier.numericCode))，下次启动生效")
+        }
+    }
+
+    func verifyPhoneIdentityNow(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let report = await adbService.verifyPhoneIdentity(serial: serial)
+            appendLog("📱 [手机身份自检 - \(config.displayName)]\n\(report)")
+            showToast(report.contains("严格判定为手机") ? "✅ 自检通过：App 识别为真机手机" : "自检完成，请查看日志")
+        }
+    }
+
+    func installAPKs(urls: [URL], for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else {
+            showToast("请先启动该虚拟机再安装 APK")
+            return
+        }
+        Task {
+            for url in urls {
+                if url.pathExtension.lowercased() == "apk" {
+                    let ok = await adbService.installAPK(serial: serial, apkURL: url) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    showToast(ok ? "✅ 已安装 \(url.lastPathComponent)" : "❌ 安装失败：\(url.lastPathComponent)")
+                } else {
+                    let ok = await adbService.pushFile(serial: serial, fileURL: url) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    showToast(ok ? "📤 已传输 \(url.lastPathComponent) 到虚拟机下载目录" : "传输失败")
+                }
+            }
+        }
+    }
+
+    /// 从内置应用搜索中心一键下载纯净 APK 并安装到指定运行中的手机
+    func downloadAndInstallApp(_ app: AppSearchResult, to config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else {
+            showToast("请先启动虚拟机「\(config.displayName)」")
+            return
+        }
+        guard !installingAppPackages.contains(app.packageName) else { return }
+        installingAppPackages.insert(app.packageName)
+        appInstallStatusText[app.packageName] = "解析直链..."
+
+        Task {
+            defer {
+                self.installingAppPackages.remove(app.packageName)
+                self.appInstallStatusText.removeValue(forKey: app.packageName)
+            }
+            do {
+                appInstallStatusText[app.packageName] = "下载 APK..."
+                let apkURL = try await appStoreService.downloadCleanAPK(for: app) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                appInstallStatusText[app.packageName] = "正在安装..."
+                let ok = await adbService.installAPK(serial: serial, apkURL: apkURL) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                try? FileManager.default.removeItem(at: apkURL)
+                showToast(ok ? "✅ 已将「\(app.name)」安装到 \(config.displayName)" : "❌ 安装「\(app.name)」失败，请查看日志")
+            } catch {
+                appendLog("❌ 获取「\(app.name)」失败：\(error.localizedDescription)")
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - v1.2 商业模拟器增强：一键精装美化（iPhone无抽屉桌面+防误触）、已装App管理、录屏、多开平铺与批量启停
+
+    /// 方案 1 一键精装美化：
+    /// 1. 隐藏复古 WebView 测试壳 + 启用鼠标防误触底部三键导航 + 0.5x 高刷丝滑动画 + 深色美学主题 + 国内优化
+    /// 2. 自动安装内置零广告 iPhone 风格无抽屉桌面 (DroidHome.apk) 并设为默认主屏幕
+    /// 3. 自动免梯安装 Via 现代轻快浏览器
+    func runOneClickBeautify(for config: VMInstanceConfig, installViaBrowser: Bool = true, darkMode: Bool = true) {
+        guard let serial = runtimeStates[config.id]?.serial else {
+            showToast("请先启动该虚拟机")
+            return
+        }
+        isBusyOperation = true
+        showToast("✨ 正在精装美化（安装 iPhone 无抽屉桌面 + 防误触优化）...")
+
+        Task {
+            defer { self.isBusyOperation = false }
+            _ = await adbService.applyOneClickBeautify(serial: serial, darkMode: darkMode) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+
+            // 安装内置 DroidHome（纯无抽屉 iPhone 逻辑桌面）并设为默认主屏幕
+            if let homeApk = locateBundledResource(named: "DroidHome", ext: "apk") {
+                appendLog("🏠 正在安装零广告 iPhone 风格无抽屉桌面 (DroidHome)...")
+                var ok = await adbService.installAPK(serial: serial, apkURL: homeApk) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                if !ok {
+                    // 兼容签名升级：若旧版签名不一致则自动卸载旧版后干净重装
+                    _ = await adbService.uninstallApp(serial: serial, packageName: "com.droidbox.home") { _ in }
+                    ok = await adbService.installAPK(serial: serial, apkURL: homeApk) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                }
+                if ok {
+                    _ = await adbService.setDefaultHomeLauncher(serial: serial, packageName: "com.droidbox.home") { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                }
+            }
+
+            if installViaBrowser {
+                let via = AppSearchResult(
+                    packageName: "mark.via",
+                    name: "Via浏览器",
+                    summary: "极简轻量现代浏览器",
+                    iconURL: "",
+                    metaText: "",
+                    sourceRaw: AppSearchSource.chinaMainstream.rawValue
+                )
+                do {
+                    let apkURL = try await appStoreService.downloadCleanAPK(for: via) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    _ = await adbService.installAPK(serial: serial, apkURL: apkURL) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    try? FileManager.default.removeItem(at: apkURL)
+                } catch {
+                    appendLog("⚠️ Via 浏览器自动安装跳过（可在「搜索安装 App」手动装）：\(error.localizedDescription)")
+                }
+            }
+
+            await refreshInstalledApps(for: config)
+            showToast("✨ 精装完成！已切换为 iPhone 无抽屉桌面 + 鼠标防误触导航")
+        }
+    }
+
+    private func locateBundledResource(named name: String, ext: String) -> URL? {
+        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
+            return url
+        }
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/\(name).\(ext)")
+        if FileManager.default.fileExists(atPath: cwdURL.path) {
+            return cwdURL
+        }
+        return nil
+    }
+
+    func refreshInstalledApps(for config: VMInstanceConfig) async {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        installedAppsByInstance[config.id] = await adbService.listInstalledUserApps(serial: serial)
+    }
+
+    func toggleScreenRecording(for config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        if recordingInstances.contains(config.id) {
+            recordingInstances.remove(config.id)
+            Task {
+                if let url = await adbService.stopScreenRecording(serial: serial, displayName: config.displayName, onLog: { l in Task { @MainActor in self.appendLog(l) } }) {
+                    showToast("🎬 高清录屏已保存至桌面：\(url.lastPathComponent)")
+                }
+            }
+        } else {
+            if adbService.startScreenRecording(serial: serial, onLog: { l in Task { @MainActor in self.appendLog(l) } }) {
+                recordingInstances.insert(config.id)
+                showToast("🔴 正在高清录屏，再次点击即可停止并保存到桌面")
+            }
+        }
+    }
+
+    /// 多开总控：一键启动所有未运行实例 / 一键关闭全部 / 窗口自动平铺排列
+    func startAllInstances() {
+        guard toolchainStatus.isCoreReady else { return }
+        for inst in instances where !(runtimeStates[inst.id]?.isRunning ?? false) {
+            startInstance(inst, sandboxMode: false, coldBoot: false)
+        }
+        showToast("🚀 正在批量启动全部虚拟机...")
+    }
+
+    func stopAllRunningInstances() {
+        for inst in instances where runtimeStates[inst.id]?.isRunning == true {
+            stopInstance(inst)
+        }
+        showToast("⏹ 正在关闭全部运行中的虚拟机...")
+    }
+
+    func tileAllRunningWindows() {
+        guard keymapEngine.checkAccessibilityPermission(prompt: true) else {
+            showToast("请在「系统设置 → 隐私与安全性 → 辅助功能」授权 DroidBox 后重试窗口排列")
+            return
+        }
+        let count = windowTracker.tileAllEmulatorWindows()
+        showToast(count > 0 ? "🪟 已将 \(count) 台运行中的手机窗口整齐平铺排列" : "未检测到正在显示的虚拟机窗口")
+    }
+
+    func refreshSnapshots(for config: VMInstanceConfig) async {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        let list = await adbService.listSnapshots(serial: serial, cleanBaselineName: config.cleanSnapshotName)
+        snapshotsByInstance[config.id] = list
+    }
+
+    func saveSnapshot(for config: VMInstanceConfig, name: String) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "_")
+        guard !cleanName.isEmpty else { return }
+        Task {
+            let ok = await adbService.saveSnapshot(serial: serial, name: cleanName) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if ok {
+                await refreshSnapshots(for: config)
+                showToast("💾 快照「\(cleanName)」已保存")
+            }
+        }
+    }
+
+    func loadSnapshot(for config: VMInstanceConfig, name: String) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let ok = await adbService.loadSnapshot(serial: serial, name: name) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if ok { showToast("⏪ 已恢复快照「\(name)」") }
+        }
+    }
+
+    func deleteSnapshot(for config: VMInstanceConfig, name: String) {
+        guard let serial = runtimeStates[config.id]?.serial else { return }
+        Task {
+            let ok = await adbService.deleteSnapshot(serial: serial, name: name) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if ok { await refreshSnapshots(for: config) }
+        }
+    }
+
+    // MARK: - 手游键鼠映射管理与悬浮层
+
+    private func loadKeymapProfiles() {
+        var loaded: [KeymapProfile] = KeymapProfile.builtInPresets
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: DroidBoxPaths.keymapsDir, includingPropertiesForKeys: nil) {
+            let decoder = JSONDecoder()
+            for file in files where file.pathExtension == "json" {
+                if let data = try? Data(contentsOf: file),
+                   let profile = try? decoder.decode(KeymapProfile.self, from: data) {
+                    if let idx = loaded.firstIndex(where: { $0.id == profile.id }) {
+                        loaded[idx] = profile
+                    } else {
+                        loaded.append(profile)
+                    }
+                }
+            }
+        }
+        keymapProfiles = loaded
+    }
+
+    func saveKeymapProfile(_ profile: KeymapProfile) {
+        if let idx = keymapProfiles.firstIndex(where: { $0.id == profile.id }) {
+            keymapProfiles[idx] = profile
+        } else {
+            keymapProfiles.append(profile)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        if let data = try? encoder.encode(profile) {
+            let url = DroidBoxPaths.keymapsDir.appendingPathComponent("\(profile.id).json")
+            try? data.write(to: url, options: .atomic)
+        }
+        if keymapEngine.isActive && keymapEngine.activeProfile.id == profile.id {
+            keymapEngine.updateProfile(profile)
+        }
+    }
+
+    func toggleKeymap(for config: VMInstanceConfig) {
+        if keymapEngine.isActive && keymapTargetInstanceId == config.id {
+            stopKeymap()
+            return
+        }
+        guard let state = runtimeStates[config.id],
+              let serial = state.serial,
+              let port = state.consolePort else {
+            showToast("请先启动目标虚拟机，再开启手游键鼠映射")
+            return
+        }
+
+        let profileId = config.keymapProfileId ?? selectedKeymapProfileId
+        let profile = keymapProfiles.first(where: { $0.id == profileId }) ?? selectedKeymapProfile
+        selectedKeymapProfileId = profile.id
+        keymapTargetInstanceId = config.id
+
+        let syncPorts: [Int] = syncKeymapToAllRunning
+            ? runtimeStates.values.compactMap { $0.consolePort }.filter { $0 != port }
+            : []
+        keymapEngine.start(serial: serial, consolePort: port, avdHint: config.id, profile: profile, syncPorts: syncPorts)
+        if keymapEngine.isActive {
+            appendLog("🎮 已开启低延迟手游键鼠映射：\(profile.name) -> \(config.displayName)")
+            showToast("🎮 键鼠映射已开启（点击模拟器画面即可用 WASD + 技能键游玩）")
+        } else {
+            showToast(keymapEngine.statusMessage)
+        }
+    }
+
+    func stopKeymap() {
+        keymapEngine.isEditMode = false
+        keymapEngine.stop()
+        overlayController.hide()
+        keymapTargetInstanceId = nil
+    }
+
+    func toggleKeymapEditMode() {
+        guard keymapEngine.isActive else {
+            showToast("请先针对运行中的虚拟机开启键鼠映射")
+            return
+        }
+        keymapEngine.isEditMode.toggle()
+        overlayController.setEditMode(keymapEngine.isEditMode)
+        if keymapEngine.isEditMode {
+            showToast("✏️ 进入拖拽摆键模式：直接在模拟器画面上拖动摇杆与技能圈，完成后点击保存")
+        } else {
+            saveKeymapProfile(keymapEngine.activeProfile)
+            showToast("✅ 键位布局已保存并切回游玩模式")
+        }
+    }
+
+    private func setupKeymapOverlayBinding() {
+        overlayController.configure(engine: keymapEngine) { [weak self] updatedProfile in
+            self?.saveKeymapProfile(updatedProfile)
+        }
+
+        keymapEngine.onWindowFrameChanged = { [weak self] tracked in
+            guard let self else { return }
+            if let tracked, self.keymapEngine.isActive, (self.showOverlayHUD || self.keymapEngine.isEditMode) {
+                self.overlayController.updateFrame(tracked.appKitFrame, isEditMode: self.keymapEngine.isEditMode)
+            } else {
+                self.overlayController.hide()
+            }
+        }
+    }
+
+    private func startPolling() {
+        Task { await syncRunningEmulatorsFromADB() }
+        statusPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.keymapEngine.checkAccessibilityPermission(prompt: false)
+                await self?.syncRunningEmulatorsFromADB()
+            }
+        }
+    }
+
+    /// 自动发现并无缝接管已经在运行的虚拟机（哪怕重启 DroidBox 也不会丢失连接）
+    private func syncRunningEmulatorsFromADB() async {
+        guard toolchainStatus.hasPlatformTools else { return }
+        let online = await adbService.listOnlineEmulators()
+        var onlineByAvd: [String: (Int, String)] = [:]
+        for serial in online {
+            if let port = Int(serial.replacingOccurrences(of: "emulator-", with: "")),
+               let avdName = await adbService.getAVDName(serial: serial) {
+                onlineByAvd[avdName] = (port, serial)
+            }
+        }
+        for inst in instances {
+            if let (port, serial) = onlineByAvd[inst.id] {
+                if case .stopped = (runtimeStates[inst.id] ?? .stopped) {
+                    runtimeStates[inst.id] = .running(consolePort: port, serial: serial, sandboxMode: false)
+                }
+            } else if case .running = (runtimeStates[inst.id] ?? .stopped) {
+                runtimeStates[inst.id] = .stopped
+            }
+        }
+        resourceUsageByInstance = await windowTracker.fetchResourceUsageByAVD()
+        // 每 15 秒（每 5 个 3 秒周期）维持一次纯硬件 GNSS 定位心跳，不带 mock 标记且不漂移
+        pollTickCount += 1
+        if pollTickCount % 5 == 0 && !online.isEmpty {
+            await adbService.heartbeatGeoLocations(onlineSerials: online)
+        }
+        if keymapEngine.isActive, let primaryPort = keymapTargetInstanceId.flatMap({ runtimeStates[$0]?.consolePort }) {
+            let extraPorts = syncKeymapToAllRunning
+                ? runtimeStates.values.compactMap { $0.consolePort }.filter { $0 != primaryPort }
+                : []
+            keymapEngine.updateSyncPorts(extraPorts)
+        }
+    }
+}

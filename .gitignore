@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+Resources/AppIcon.iconset/
+*.idsig
+HANDOFF.md
