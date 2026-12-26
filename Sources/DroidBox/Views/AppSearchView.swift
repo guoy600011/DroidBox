@@ -27,6 +27,14 @@ struct AppSearchView: View {
         return runningInstances.first
     }
 
+    private var installedAppsMap: [String: ADBService.InstalledAppInfo] {
+        guard let target = activeTargetInstance,
+              let list = store.installedAppsByInstance[target.id] else {
+            return [:]
+        }
+        return Dictionary(uniqueKeysWithValues: list.map { ($0.packageName, $0) })
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // 顶部搜索与目标手机栏
@@ -42,14 +50,28 @@ struct AppSearchView: View {
                     Spacer()
 
                     if let target = activeTargetInstance {
-                        Picker("安装到手机", selection: $ui.targetInstanceId) {
-                            ForEach(runningInstances) { inst in
-                                Text("📱 \(inst.displayName)").tag(inst.id)
+                        HStack(spacing: 8) {
+                            Picker("安装到手机", selection: $ui.targetInstanceId) {
+                                ForEach(runningInstances) { inst in
+                                    Text("📱 \(inst.displayName)").tag(inst.id)
+                                }
                             }
-                        }
-                        .frame(width: 220)
-                        .onAppear {
-                            if ui.targetInstanceId.isEmpty { ui.targetInstanceId = target.id }
+                            .frame(width: 210)
+                            .onAppear {
+                                if ui.targetInstanceId.isEmpty { ui.targetInstanceId = target.id }
+                                Task { await store.refreshInstalledApps(for: target) }
+                            }
+
+                            Button {
+                                Task {
+                                    await store.refreshInstalledApps(for: target)
+                                    store.showToast("已刷新「\(target.displayName)」的已安装应用状态")
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                            .help("刷新目标手机已安装应用状态")
                         }
                     } else {
                         Label("请先启动一台虚拟机后再安装", systemImage: "exclamationmark.triangle.fill")
@@ -143,9 +165,23 @@ struct AppSearchView: View {
                 }
             }
         }
+        .onAppear {
+            if let target = activeTargetInstance {
+                if ui.targetInstanceId.isEmpty { ui.targetInstanceId = target.id }
+                Task { await store.refreshInstalledApps(for: target) }
+            }
+        }
+        .onChange(of: ui.targetInstanceId) { _, _ in
+            if let target = activeTargetInstance {
+                Task { await store.refreshInstalledApps(for: target) }
+            }
+        }
         .onChange(of: runningInstances.count) { _, _ in
             if let first = runningInstances.first, !runningInstances.contains(where: { $0.id == ui.targetInstanceId }) {
                 ui.targetInstanceId = first.id
+            }
+            if let target = activeTargetInstance {
+                Task { await store.refreshInstalledApps(for: target) }
             }
         }
     }
@@ -153,6 +189,8 @@ struct AppSearchView: View {
     private func appRowCard(_ app: AppSearchResult) -> some View {
         let isInstalling = store.installingAppPackages.contains(app.packageName)
         let statusText = store.appInstallStatusText[app.packageName]
+        let installedInfo = installedAppsMap[app.packageName]
+        let isInstalled = (installedInfo != nil)
 
         return HStack(spacing: 14) {
             AsyncImage(url: URL(string: app.iconURL)) { phase in
@@ -176,6 +214,17 @@ struct AppSearchView: View {
                 HStack(spacing: 8) {
                     Text(app.name)
                         .font(.headline)
+
+                    if let installed = installedInfo {
+                        let verSuffix = installed.versionName.isEmpty ? "" : " v\(installed.versionName)"
+                        Label("已安装\(verSuffix)", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .foregroundColor(.green)
+                    }
+
                     if !app.metaText.isEmpty {
                         Text(app.metaText)
                             .font(.caption2)
@@ -203,13 +252,36 @@ struct AppSearchView: View {
                         .font(.caption)
                         .foregroundColor(.accentColor)
                 }
+            } else if isInstalled {
+                HStack(spacing: 8) {
+                    Button {
+                        guard let target = activeTargetInstance else { return }
+                        store.openInstalledApp(packageName: app.packageName, displayName: app.name, on: target)
+                    } label: {
+                        Label("打开", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(activeTargetInstance == nil)
+
+                    Button {
+                        guard let target = activeTargetInstance else { return }
+                        store.downloadAndInstallApp(app, to: target, isUpdate: true)
+                    } label: {
+                        Label("更新", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(activeTargetInstance == nil)
+                    .help("重新拉取最新纯净版 APK 覆盖更新")
+                }
             } else {
-                Button("下载并安装") {
+                Button {
                     guard let target = activeTargetInstance else {
                         store.showToast("请先启动一台虚拟机，再一键安装 App")
                         return
                     }
-                    store.downloadAndInstallApp(app, to: target)
+                    store.downloadAndInstallApp(app, to: target, isUpdate: false)
+                } label: {
+                    Label("下载并安装", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(activeTargetInstance == nil)

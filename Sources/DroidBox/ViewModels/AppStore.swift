@@ -514,6 +514,7 @@ final class AppStore: ObservableObject {
                     }
                 }
                 await refreshSnapshots(for: config)
+                await refreshInstalledApps(for: config)
             } catch {
                 runtimeStates[config.id] = .stopped
                 appendLog("❌ 启动失败：\(error.localizedDescription)")
@@ -609,11 +610,13 @@ final class AppStore: ObservableObject {
             return
         }
         Task {
+            var installedAnyAPK = false
             for url in urls {
                 if url.pathExtension.lowercased() == "apk" {
                     let ok = await adbService.installAPK(serial: serial, apkURL: url) { line in
                         Task { @MainActor in self.appendLog(line) }
                     }
+                    if ok { installedAnyAPK = true }
                     showToast(ok ? "✅ 已安装 \(url.lastPathComponent)" : "❌ 安装失败：\(url.lastPathComponent)")
                 } else {
                     let ok = await adbService.pushFile(serial: serial, fileURL: url) { line in
@@ -622,18 +625,36 @@ final class AppStore: ObservableObject {
                     showToast(ok ? "📤 已传输 \(url.lastPathComponent) 到虚拟机下载目录" : "传输失败")
                 }
             }
+            if installedAnyAPK {
+                await refreshInstalledApps(for: config)
+            }
         }
     }
 
-    /// 从内置应用搜索中心一键下载纯净 APK 并安装到指定运行中的手机
-    func downloadAndInstallApp(_ app: AppSearchResult, to config: VMInstanceConfig) {
+    /// 在目标手机上直接打开已安装的应用并置顶显示手机窗口
+    func openInstalledApp(packageName: String, displayName: String, on config: VMInstanceConfig) {
+        guard let serial = runtimeStates[config.id]?.serial else {
+            showToast("请先启动虚拟机「\(config.displayName)」")
+            return
+        }
+        Task {
+            await adbService.launchApp(serial: serial, packageName: packageName) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            openCleanDisplay(for: config)
+            showToast("🚀 已在「\(config.displayName)」打开 \(displayName)")
+        }
+    }
+
+    /// 从内置应用搜索中心一键下载纯净 APK 并安装/更新到指定运行中的手机
+    func downloadAndInstallApp(_ app: AppSearchResult, to config: VMInstanceConfig, isUpdate: Bool = false) {
         guard let serial = runtimeStates[config.id]?.serial else {
             showToast("请先启动虚拟机「\(config.displayName)」")
             return
         }
         guard !installingAppPackages.contains(app.packageName) else { return }
         installingAppPackages.insert(app.packageName)
-        appInstallStatusText[app.packageName] = "解析直链..."
+        appInstallStatusText[app.packageName] = isUpdate ? "检查新版直链..." : "解析直链..."
 
         Task {
             defer {
@@ -641,16 +662,20 @@ final class AppStore: ObservableObject {
                 self.appInstallStatusText.removeValue(forKey: app.packageName)
             }
             do {
-                appInstallStatusText[app.packageName] = "下载 APK..."
+                appInstallStatusText[app.packageName] = isUpdate ? "下载更新包..." : "下载 APK..."
                 let apkURL = try await appStoreService.downloadCleanAPK(for: app) { line in
                     Task { @MainActor in self.appendLog(line) }
                 }
-                appInstallStatusText[app.packageName] = "正在安装..."
+                appInstallStatusText[app.packageName] = isUpdate ? "正在覆盖更新..." : "正在安装..."
                 let ok = await adbService.installAPK(serial: serial, apkURL: apkURL) { line in
                     Task { @MainActor in self.appendLog(line) }
                 }
                 try? FileManager.default.removeItem(at: apkURL)
-                showToast(ok ? "✅ 已将「\(app.name)」安装到 \(config.displayName)" : "❌ 安装「\(app.name)」失败，请查看日志")
+                if ok {
+                    await refreshInstalledApps(for: config)
+                }
+                let verb = isUpdate ? "更新" : "安装"
+                showToast(ok ? "✅ 已为「\(config.displayName)」\(verb)「\(app.name)」" : "❌ \(verb)「\(app.name)」失败，请查看日志")
             } catch {
                 appendLog("❌ 获取「\(app.name)」失败：\(error.localizedDescription)")
                 showToast(error.localizedDescription)
@@ -801,6 +826,7 @@ final class AppStore: ObservableObject {
             }
             if ok {
                 await refreshSnapshots(for: config)
+                await refreshInstalledApps(for: config)
                 showToast("💾 快照「\(cleanName)」已保存")
             }
         }
@@ -955,6 +981,7 @@ final class AppStore: ObservableObject {
             if let (port, serial) = onlineByAvd[inst.id] {
                 if case .stopped = (runtimeStates[inst.id] ?? .stopped) {
                     runtimeStates[inst.id] = .running(consolePort: port, serial: serial, sandboxMode: false)
+                    Task { await self.refreshInstalledApps(for: inst) }
                 }
             } else if case .running = (runtimeStates[inst.id] ?? .stopped) {
                 runtimeStates[inst.id] = .stopped

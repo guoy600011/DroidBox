@@ -474,6 +474,7 @@ final class ADBService {
         var id: String { packageName }
         let packageName: String
         let apkPath: String
+        let versionName: String
     }
 
     /// 方案 1 一键精装美化（彻底告别 AOSP 毛坯房 + 鼠标防误触 + iPhone 桌面习惯）
@@ -538,19 +539,30 @@ final class ADBService {
         return false
     }
 
-    /// 列出已安装的所有第三方用户 App
+    /// 列出已安装的所有第三方用户 App（含 apkPath 与 versionName，单次 shell 高速获取）
     func listInstalledUserApps(serial: String) async -> [InstalledAppInfo] {
-        let res = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "pm", "list", "packages", "-3", "-f"])
+        let script = """
+        for line in $(pm list packages -3 -f 2>/dev/null); do
+          body="${line#package:}"
+          pkg="${body##*=}"
+          path="${body%=*}"
+          [ -z "$pkg" ] && continue
+          ver=$(dumpsys package "$pkg" 2>/dev/null | grep -m1 "versionName=" | sed 's/.*versionName=//' | tr -d '\\r')
+          printf '%s|%s|%s\\n' "$pkg" "$path" "$ver"
+        done
+        """
+        let res = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", script])
         var apps: [InstalledAppInfo] = []
         for line in res.stdout.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("package:") else { continue }
-            let body = String(trimmed.dropFirst("package:".count))
-            if let eqIdx = body.lastIndex(of: "=") {
-                let path = String(body[..<eqIdx])
-                let pkg = String(body[body.index(after: eqIdx)...])
-                if !pkg.isEmpty {
-                    apps.append(InstalledAppInfo(packageName: pkg, apkPath: path))
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.components(separatedBy: "|")
+            if parts.count >= 2 {
+                let pkg = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let path = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let ver = parts.count >= 3 ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                if !pkg.isEmpty && !pkg.contains(" ") {
+                    apps.append(InstalledAppInfo(packageName: pkg, apkPath: path, versionName: ver))
                 }
             }
         }

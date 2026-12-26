@@ -552,18 +552,26 @@ struct InstanceDetailView: View {
                             Image(systemName: "app.badge.checkmark")
                                 .foregroundColor(.accentColor)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(app.packageName)
-                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                HStack(spacing: 6) {
+                                    Text(app.packageName)
+                                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                    if !app.versionName.isEmpty {
+                                        Text("v\(app.versionName)")
+                                            .font(.caption2.monospaced())
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
                                 Text(app.apkPath)
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                             }
                             Spacer()
-                            Button("启动") {
-                                if let s = state.serial {
-                                    Task { await store.adbService.launchApp(serial: s, packageName: app.packageName) { l in Task { @MainActor in store.appendLog(l) } } }
-                                }
+                            Button("打开") {
+                                store.openInstalledApp(packageName: app.packageName, displayName: app.packageName, on: config)
                             }
                             Button("强停") {
                                 if let s = state.serial {
