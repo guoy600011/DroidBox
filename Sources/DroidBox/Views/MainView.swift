@@ -2,6 +2,8 @@ import SwiftUI
 
 final class MainUIState: ObservableObject {
     @Published var showCreateSheet = false
+    @Published var showWirelessConnectPopover = false
+    @Published var wirelessAddress = ""
 }
 
 struct MainView: View {
@@ -40,12 +42,106 @@ struct MainView: View {
                         }
                     }
 
+                    Section {
+                        if store.physicalDevices.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "cable.connector")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text("插 USB 真机自动识别")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 2)
+                        } else {
+                            ForEach(store.physicalDevices) { dev in
+                                Button {
+                                    store.selectedTab = .instances
+                                    store.selectedPhysicalSerial = dev.serial
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(dev.isReady ? Color.green : Color.orange)
+                                            .frame(width: 8, height: 8)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(dev.displayName)
+                                                .font(.system(size: 12, weight: .medium))
+                                                .lineLimit(1)
+                                            if dev.isReady {
+                                                let bat = dev.batteryLevel.map { " · \($0)%" } ?? ""
+                                                Text("\(dev.kind == .physicalUSB ? "USB 真机" : "无线真机")\(bat)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.green)
+                                            } else {
+                                                Text(dev.state == "unauthorized" ? "请在手机点允许调试" : "设备离线")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.orange)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .listRowBackground(
+                                    (store.selectedTab == .instances && store.selectedPhysicalSerial == dev.serial)
+                                        ? Color.green.opacity(0.18)
+                                        : Color.clear
+                                )
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("物理真机（高抗风控）")
+                            Spacer()
+                            Button {
+                                ui.showWirelessConnectPopover = true
+                            } label: {
+                                Image(systemName: "wifi.circle")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                            .help("通过局域网 IP:端口 连接无线调试真机")
+                            .popover(isPresented: $ui.showWirelessConnectPopover) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("连接无线调试真机")
+                                        .font(.headline)
+                                    Text("在安卓手机「开发者选项 → 无线调试」中查看 IP 地址与端口，输入后即可连接。")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    TextField("例如 192.168.1.50:5555", text: $ui.wirelessAddress)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit {
+                                            store.connectWirelessPhysicalDevice(address: ui.wirelessAddress)
+                                            ui.showWirelessConnectPopover = false
+                                        }
+                                    HStack {
+                                        Spacer()
+                                        Button("取消") { ui.showWirelessConnectPopover = false }
+                                        Button("连接") {
+                                            store.connectWirelessPhysicalDevice(address: ui.wirelessAddress)
+                                            ui.showWirelessConnectPopover = false
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(ui.wirelessAddress.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    }
+                                }
+                                .padding(14)
+                                .frame(width: 280)
+                            }
+                        }
+                    }
+
                     if !store.instances.isEmpty {
-                        Section("我的手机实例 (\(store.instances.count))") {
+                        Section("我的虚拟机实例 (\(store.instances.count))") {
                             ForEach(store.instances) { inst in
                                 let state = store.runtimeStates[inst.id] ?? .stopped
                                 Button {
                                     store.selectedTab = .instances
+                                    store.selectedPhysicalSerial = nil
                                     store.selectedInstanceId = inst.id
                                 } label: {
                                     HStack(spacing: 8) {
@@ -73,7 +169,7 @@ struct MainView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .listRowBackground(
-                                    (store.selectedTab == .instances && store.selectedInstanceId == inst.id)
+                                    (store.selectedTab == .instances && store.selectedPhysicalSerial == nil && store.selectedInstanceId == inst.id)
                                         ? Color.accentColor.opacity(0.16)
                                         : Color.clear
                                 )
@@ -201,7 +297,9 @@ struct MainView: View {
                     Group {
                         switch store.selectedTab {
                         case .instances:
-                            if let instance = store.selectedInstance {
+                            if let phys = store.selectedPhysicalDevice {
+                                PhysicalDeviceDetailView(device: phys)
+                            } else if let instance = store.selectedInstance {
                                 InstanceDetailView(config: instance, onOpenCreateSheet: { ui.showCreateSheet = true })
                             } else {
                                 emptyInstancesView

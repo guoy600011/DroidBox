@@ -1,9 +1,366 @@
 import Foundation
 import CoreLocation
 
-/// 负责与运行中的安卓虚拟机通过 ADB 交互：国内本地化优化、一键 Root、APK 安装、文件互通、快照与定位模拟
+/// 设备接入类型（真机 USB / 真机无线调试 / 本机 ARM64 虚拟机）
+enum AndroidDeviceKind: String, Codable, Sendable {
+    case physicalUSB = "physical_usb"
+    case physicalWiFi = "physical_wifi"
+    case emulator = "emulator"
+
+    var label: String {
+        switch self {
+        case .physicalUSB: return "USB 物理真机"
+        case .physicalWiFi: return "无线调试真机"
+        case .emulator: return "本机 ARM64 虚拟机"
+        }
+    }
+}
+
+/// 统一设备模型（涵盖已插线的真实安卓手机、无线调试真机与本机虚拟机）
+struct ConnectedAndroidDevice: Identifiable, Equatable, Sendable {
+    var id: String { serial }
+    let serial: String
+    let kind: AndroidDeviceKind
+    let state: String               // "device" | "unauthorized" | "offline"
+    let manufacturer: String
+    let model: String
+    let androidVersion: String
+    let batteryLevel: Int?
+    let screenSize: String
+
+    var isPhysical: Bool { kind != .emulator }
+    var isReady: Bool { state == "device" }
+
+    var displayName: String {
+        if !manufacturer.isEmpty && !model.isEmpty {
+            return model.lowercased().hasPrefix(manufacturer.lowercased()) ? model : "\(manufacturer) \(model)"
+        }
+        if !model.isEmpty { return model }
+        return serial
+    }
+}
+
+/// 防风控环境体检单项结果
+struct RiskAuditItem: Identifiable, Codable, Equatable, Sendable {
+    var id: String { key }
+    let key: String
+    let title: String
+    let status: String          // "pass" | "warn" | "fail"
+    let value: String
+    let advice: String
+}
+
+/// 防风控环境体检完整报告
+struct DeviceRiskAuditReport: Codable, Equatable, Sendable {
+    let serial: String
+    let isPhysical: Bool
+    let score: Int              // 0..100
+    let grade: String           // "A · 真机低风险" | "B · 中等风险" | "D · 模拟器高危"
+    let summary: String
+    let touchEngineTier: String
+    let items: [RiskAuditItem]
+}
+
+/// 负责与运行中的安卓虚拟机及直连物理真机通过 ADB 交互：国内本地化优化、一键 Root、APK 安装、文件互通、快照、定位与防风控体检
 final class ADBService {
     private var adb: String { DroidBoxPaths.adbPath.path }
+    private var deviceMetaCache: [String: (manufacturer: String, model: String, androidVersion: String, screenSize: String, battery: Int?, updatedAt: Date)] = [:]
+    private let metaCacheLock = NSLock()
+
+    /// 列出所有已连接的安卓设备（同时发现 USB 物理真机、无线调试真机与本机虚拟机；含未授权状态提示）
+    func listConnectedDevices() async -> [ConnectedAndroidDevice] {
+        guard FileManager.default.isExecutableFile(atPath: adb) else { return [] }
+        let res = await ShellRunner.run(executable: adb, arguments: ["devices", "-l"])
+        var devices: [ConnectedAndroidDevice] = []
+
+        for line in res.stdout.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("List of") || trimmed.hasPrefix("*") { continue }
+            let parts = trimmed.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
+            guard parts.count >= 2 else { continue }
+
+            let serial = parts[0]
+            let state = parts[1]
+            guard ["device", "unauthorized", "offline"].contains(state) else { continue }
+
+            let kind: AndroidDeviceKind
+            if serial.hasPrefix("emulator-") {
+                kind = .emulator
+            } else if serial.contains(":") || serial.contains("_adb-tls-connect") {
+                kind = .physicalWiFi
+            } else {
+                kind = .physicalUSB
+            }
+
+            var rawModel = ""
+            for token in parts.dropFirst(2) {
+                if token.hasPrefix("model:") {
+                    rawModel = String(token.dropFirst(6)).replacingOccurrences(of: "_", with: " ")
+                }
+            }
+
+            var manufacturer = ""
+            var model = rawModel
+            var androidVersion = ""
+            var screenSize = ""
+            var battery: Int? = nil
+
+            if state == "device" && kind != .emulator {
+                let cached = metaCacheLock.withLock { deviceMetaCache[serial] }
+                if let cached, Date().timeIntervalSince(cached.updatedAt) < 20 {
+                    manufacturer = cached.manufacturer
+                    model = cached.model
+                    androidVersion = cached.androidVersion
+                    screenSize = cached.screenSize
+                    battery = cached.battery
+                } else {
+                    let probe = await ShellRunner.run(
+                        executable: adb,
+                        arguments: [
+                            "-s", serial, "shell",
+                            "printf '%s|%s|%s|%s|%s\\n' \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.model)\" \"$(getprop ro.build.version.release)\" \"$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -n 1)\" \"$(dumpsys battery 2>/dev/null | awk '/level:/{print $2; exit}')\""
+                        ]
+                    )
+                    let cols = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "|")
+                    if cols.count >= 3 {
+                        manufacturer = cols[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let probedModel = cols[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !probedModel.isEmpty { model = probedModel }
+                        androidVersion = cols[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cols.count >= 4 { screenSize = cols[3].trimmingCharacters(in: .whitespacesAndNewlines) }
+                        if cols.count >= 5 { battery = Int(cols[4].trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        metaCacheLock.withLock {
+                            deviceMetaCache[serial] = (manufacturer, model, androidVersion, screenSize, battery, Date())
+                        }
+                    }
+                }
+            }
+
+            devices.append(ConnectedAndroidDevice(
+                serial: serial,
+                kind: kind,
+                state: state,
+                manufacturer: manufacturer,
+                model: model,
+                androidVersion: androidVersion,
+                batteryLevel: battery,
+                screenSize: screenSize
+            ))
+        }
+
+        // 优先排 USB 真机 -> 无线真机 -> 虚拟机
+        return devices.sorted { lhs, rhs in
+            let rank: (AndroidDeviceKind) -> Int = {
+                switch $0 {
+                case .physicalUSB: return 0
+                case .physicalWiFi: return 1
+                case .emulator: return 2
+                }
+            }
+            if rank(lhs.kind) != rank(rhs.kind) { return rank(lhs.kind) < rank(rhs.kind) }
+            return lhs.serial < rhs.serial
+        }
+    }
+
+    /// 连接无线调试真机（如 192.168.1.50:5555 或无线调试端口）
+    func connectWirelessDevice(address: String, onLog: @escaping @Sendable (String) -> Void) async -> (Bool, String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "请输入真机 IP:端口") }
+        let res = await ShellRunner.run(executable: adb, arguments: ["connect", trimmed])
+        let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = res.isSuccess && (out.lowercased().contains("connected to") || out.lowercased().contains("already connected"))
+        onLog(ok ? "📶 无线真机已连接：\(out)" : "❌ 无线连接失败：\(out)")
+        return (ok, out)
+    }
+
+    func disconnectWirelessDevice(address: String, onLog: @escaping @Sendable (String) -> Void) async {
+        let res = await ShellRunner.run(executable: adb, arguments: ["disconnect", address])
+        onLog("🔌 已断开无线真机：\(res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines))")
+    }
+
+    /// 一键防风控环境深度体检（实测硬件载体、系统签名、GPU 渲染器、传感器、Root 痕迹与内核级 uinput 触控通道）
+    func auditDeviceAntiBotHealth(serial: String, isPhysical: Bool, touchEngine: HumanizedTouchEngine) async -> DeviceRiskAuditReport {
+        let probeScript = """
+        echo "QEMU=$(getprop ro.kernel.qemu)"
+        echo "HW=$(getprop ro.hardware)"
+        echo "BOARD=$(getprop ro.product.board)"
+        echo "TAGS=$(getprop ro.build.tags)"
+        echo "DEBUG=$(getprop ro.debuggable)"
+        echo "VERIFIED=$(getprop ro.boot.verifiedbootstate)"
+        echo "MODEL=$(getprop ro.product.manufacturer) $(getprop ro.product.model)"
+        echo "GLES=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 'GLES:' | tr -d '\\r')"
+        echo "GOLDFISH_SENSOR=$(dumpsys sensorservice 2>/dev/null | grep -ic 'goldfish' || true)"
+        echo "ROOT_TRACE=$( (pgrep -f 'magiskd|ksud' >/dev/null 2>&1 || [ -e /sbin/su ] || [ -e /system/bin/su ] || [ -d /debug_ramdisk ]) && echo YES || echo NO )"
+        echo "ADB_ENABLED=$(settings get global adb_enabled 2>/dev/null)"
+        echo "ACCESSIBILITY=$(settings get secure enabled_accessibility_services 2>/dev/null)"
+        """
+        let res = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", probeScript])
+        var kv: [String: String] = [:]
+        for line in res.stdout.components(separatedBy: .newlines) {
+            if let eq = line.firstIndex(of: "=") {
+                let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                kv[k] = v
+            }
+        }
+
+        let touchProbe = await touchEngine.probeTouchChannel(serial: serial)
+        var score = 100
+        var items: [RiskAuditItem] = []
+
+        // 1. 硬件载体（真机 vs QEMU 模拟器）
+        let isQemu = (kv["QEMU"] == "1") || (kv["HW"]?.lowercased().contains("ranchu") == true) || (kv["HW"]?.lowercased().contains("goldfish") == true) || !isPhysical
+        if !isQemu {
+            items.append(RiskAuditItem(
+                key: "hardware",
+                title: "设备载体与芯片",
+                status: "pass",
+                value: "\(kv["MODEL"] ?? serial) (hardware=\(kv["HW"] ?? "real"))",
+                advice: "物理真机，具备真实 SoC 与硬件 TEE 证明链"
+            ))
+        } else {
+            score -= 45
+            items.append(RiskAuditItem(
+                key: "hardware",
+                title: "设备载体与芯片",
+                status: "fail",
+                value: "模拟器 (qemu=\(kv["QEMU"] ?? "1"), hw=\(kv["HW"] ?? "ranchu"))",
+                advice: "出行/电商/社交等强风控 App 极易识别模拟器，建议插一台二手物理真机"
+            ))
+        }
+
+        // 2. GPU 渲染器
+        let gles = kv["GLES"] ?? ""
+        let isEmuGPU = gles.lowercased().contains("emulator") || gles.lowercased().contains("angle") || gles.lowercased().contains("goldfish") || gles.lowercased().contains("swiftshader")
+        if !gles.isEmpty && !isEmuGPU {
+            items.append(RiskAuditItem(
+                key: "gpu",
+                title: "GPU 图形渲染器",
+                status: "pass",
+                value: String(gles.prefix(70)),
+                advice: "真实手机移动 GPU（Adreno/Mali/Immortalis）"
+            ))
+        } else {
+            score -= 20
+            items.append(RiskAuditItem(
+                key: "gpu",
+                title: "GPU 图形渲染器",
+                status: isEmuGPU ? "fail" : "warn",
+                value: gles.isEmpty ? "未能读取" : String(gles.prefix(78)),
+                advice: "OpenGL 渲染器暴露虚拟化转译层特征"
+            ))
+        }
+
+        // 3. 系统签名与构建类型
+        let tags = kv["TAGS"] ?? ""
+        let debuggable = kv["DEBUG"] ?? ""
+        if tags == "release-keys" && debuggable != "1" {
+            items.append(RiskAuditItem(
+                key: "build_sig",
+                title: "系统签名与官方完整性",
+                status: "pass",
+                value: "release-keys · debuggable=0",
+                advice: "官方量产正式版系统"
+            ))
+        } else {
+            score -= 15
+            items.append(RiskAuditItem(
+                key: "build_sig",
+                title: "系统签名与官方完整性",
+                status: "fail",
+                value: "tags=\(tags.isEmpty ? "unknown" : tags), debuggable=\(debuggable)",
+                advice: "非量产签名（test-keys / userdebug），易被风控加权"
+            ))
+        }
+
+        // 4. 传感器真实性
+        let goldfishSensors = Int(kv["GOLDFISH_SENSOR"] ?? "0") ?? 0
+        if goldfishSensors == 0 && !isQemu {
+            items.append(RiskAuditItem(
+                key: "sensors",
+                title: "陀螺仪与加速度传感器",
+                status: "pass",
+                value: "物理厂商传感器（无 Goldfish 虚拟特征）",
+                advice: "正常具备真实手持微抖与环境传感器"
+            ))
+        } else {
+            score -= 10
+            items.append(RiskAuditItem(
+                key: "sensors",
+                title: "陀螺仪与加速度传感器",
+                status: "fail",
+                value: "检测到 \(goldfishSensors) 个 Goldfish 虚拟传感器",
+                advice: "虚拟传感器名字与静止数据易被设备指纹识别"
+            ))
+        }
+
+        // 5. Root / Hook / 无障碍痕迹
+        let hasRoot = (kv["ROOT_TRACE"] == "YES")
+        let acc = kv["ACCESSIBILITY"] ?? ""
+        let hasAcc = !acc.isEmpty && acc != "null"
+        if !hasRoot && !hasAcc {
+            items.append(RiskAuditItem(
+                key: "root_acc",
+                title: "Root 与无障碍服务痕迹",
+                status: "pass",
+                value: "无 Magisk/su 守护进程，无异常无障碍服务",
+                advice: "干净环境，不触发反外挂与无障碍拦截"
+            ))
+        } else {
+            score -= hasRoot ? 15 : 8
+            items.append(RiskAuditItem(
+                key: "root_acc",
+                title: "Root 与无障碍服务痕迹",
+                status: "warn",
+                value: "\(hasRoot ? "检测到 Root/Magisk 痕迹" : "无 Root") · \(hasAcc ? "已启无障碍" : "无障碍关闭")",
+                advice: "日常操作强风控 App 建议保持未 Root、关闭第三方无障碍服务"
+            ))
+        }
+
+        // 6. AI 拟人触控通道
+        if touchProbe.hasKernelUInput {
+            items.append(RiskAuditItem(
+                key: "touch_channel",
+                title: "AI 拟人触控注入通道",
+                status: "pass",
+                value: touchProbe.label,
+                advice: "已启用免 Root 内核级触控，附带随机落点、动态压感与贝塞尔曲线"
+            ))
+        } else {
+            score -= 8
+            items.append(RiskAuditItem(
+                key: "touch_channel",
+                title: "AI 拟人触控注入通道",
+                status: "warn",
+                value: touchProbe.label,
+                advice: "该系统未开放 /dev/uinput，自动降级为 TouchBridge 拟人通道"
+            ))
+        }
+
+        score = max(0, min(100, score))
+        let grade: String
+        let summary: String
+        if !isQemu && score >= 80 {
+            grade = "A · 物理真机低风险（推荐 AI 助手操作主流强风控 App）"
+            summary = "硬件环境完全真实 + 内核级拟人触控已就绪。建议让 Muse 以视觉截图为主、少调 ui-tree、保持自然操作间隔。"
+        } else if score >= 55 {
+            grade = "B · 中等风险"
+            summary = "部分系统属性或 Root 痕迹存在暴露风险，轻度浏览可用，高频或交易场景需注意。"
+        } else {
+            grade = "D · 模拟器高风险（仅建议测试/沙箱）"
+            summary = "底层 QEMU/ranchu/GPU 渲染器易被大厂风控识别。强烈建议插入一台二手未 Root 安卓真机作为 Muse 专属手机。"
+        }
+
+        return DeviceRiskAuditReport(
+            serial: serial,
+            isPhysical: !isQemu,
+            score: score,
+            grade: grade,
+            summary: summary,
+            touchEngineTier: touchProbe.tier,
+            items: items
+        )
+    }
 
     /// 列出所有当前在线的 emulator 序列号（如 emulator-5554）
     func listOnlineEmulators() async -> Set<String> {
@@ -602,36 +959,49 @@ final class ADBService {
         _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "keyevent", "\(keyCode)"])
     }
 
-    /// 将 Mac 端文本智能输入到手机（纯 ASCII 直输；含中文/Emoji 通过内置 clip_bridge.dex 写入 Android 系统剪贴板并自动粘贴！）
+    /// 将 Mac 端文本智能输入到手机（纯 ASCII 在拟人模式下按真人打字节律分段键入；中文/Emoji 通过内置 clip_bridge.dex 写入剪贴板并粘贴）
     @discardableResult
     func inputTextSmart(
         serial: String,
         text: String,
         autoPasteUnicode: Bool = true,
+        humanizedTyping: Bool = false,
         onLog: @escaping @Sendable (String) -> Void
     ) async -> String {
         let trimmed = text.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return "empty" }
 
-        // 1. 优先通过内置 3.2KB clip_bridge.dex 写入 Android 10~17 系统剪贴板（完整支持中文与 Emoji）
-        let clipOk = await writeClipboardViaBridge(serial: serial, text: trimmed)
+        // 1. 仅在含非 ASCII 或需要同步剪贴板时写入剪贴板（拟人 ASCII 逐字打字不污染剪贴板）
+        let isPureASCII = trimmed.allSatisfy({ $0.isASCII && !$0.isNewline })
+        if isPureASCII {
+            if humanizedTyping && trimmed.count <= 48 {
+                // 拟人化分块/逐字键入，带 45~115ms 随机打字节奏
+                var idx = trimmed.startIndex
+                while idx < trimmed.endIndex {
+                    let step = Int.random(in: 1...2)
+                    let end = trimmed.index(idx, offsetBy: step, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+                    let piece = escapeForADBInputText(String(trimmed[idx..<end]))
+                    _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "text", piece])
+                    idx = end
+                    if idx < trimmed.endIndex {
+                        try? await Task.sleep(nanoseconds: UInt64.random(in: 45_000_000...115_000_000))
+                    }
+                }
+                onLog("⌨️ 已按拟人打字节律输入 ASCII 文本 (\(trimmed.count) 字符)")
+                return "ascii_humanized"
+            } else {
+                let inputSafe = escapeForADBInputText(trimmed)
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "text", inputSafe])
+                onLog("⌨️ 已将文本输入到手机焦点输入框")
+                return "ascii_direct"
+            }
+        }
 
-        // 2. 纯可见 ASCII 直接 `input text`；非 ASCII（中文/Emoji）在剪贴板写入成功后发 KEYCODE_PASTE (279)
-        if trimmed.allSatisfy({ $0.isASCII && !$0.isNewline }) {
-            let inputSafe = trimmed
-                .replacingOccurrences(of: " ", with: "%s")
-                .replacingOccurrences(of: "&", with: "\\&")
-                .replacingOccurrences(of: ";", with: "\\;")
-                .replacingOccurrences(of: "(", with: "\\(")
-                .replacingOccurrences(of: ")", with: "\\)")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "'", with: "\\'")
-            _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "text", inputSafe])
-            onLog("⌨️ 已将文本输入到手机焦点输入框并同步剪贴板")
-            return "ascii_direct"
-        } else if clipOk {
+        // 2. 非 ASCII（中文/Emoji）：通过内置 3.2KB clip_bridge.dex 写入 Android 10~17 系统剪贴板并粘贴
+        let clipOk = await writeClipboardViaBridge(serial: serial, text: trimmed)
+        if clipOk {
             if autoPasteUnicode {
-                try? await Task.sleep(nanoseconds: 80_000_000)
+                try? await Task.sleep(nanoseconds: UInt64.random(in: 90_000_000...180_000_000))
                 _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "keyevent", "279"])
                 onLog("⌨️ 已通过系统剪贴板将中文/Unicode 文本粘贴到焦点输入框")
                 return "clipboard_paste"
@@ -643,6 +1013,17 @@ final class ADBService {
             onLog("⚠️ 剪贴板桥未就绪，未能写入非 ASCII 文本")
             return "failed"
         }
+    }
+
+    private func escapeForADBInputText(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: " ", with: "%s")
+            .replacingOccurrences(of: "&", with: "\\&")
+            .replacingOccurrences(of: ";", with: "\\;")
+            .replacingOccurrences(of: "(", with: "\\(")
+            .replacingOccurrences(of: ")", with: "\\)")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "'", with: "\\'")
     }
 
     /// 供控制台快捷发送文本使用

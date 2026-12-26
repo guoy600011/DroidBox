@@ -34,6 +34,9 @@ fi
 if [ -f "$PROJECT_DIR/Resources/clip_bridge.dex" ]; then
     cp "$PROJECT_DIR/Resources/clip_bridge.dex" "$APP_BUNDLE/Contents/Resources/clip_bridge.dex"
 fi
+if [ -f "$PROJECT_DIR/Resources/touch_bridge.dex" ]; then
+    cp "$PROJECT_DIR/Resources/touch_bridge.dex" "$APP_BUNDLE/Contents/Resources/touch_bridge.dex"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -57,9 +60,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.4</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>144</string>
+    <string>150</string>
     <key>DroidBoxGitHubRepo</key>
     <string>https://github.com/guoy600011/DroidBox</string>
     <key>LSMinimumSystemVersion</key>

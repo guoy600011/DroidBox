@@ -116,21 +116,31 @@ private final class UITreeXMLParser: NSObject, XMLParserDelegate {
 }
 
 /// 本地 AI Agent 双模控制 HTTP API 服务（默认关闭；仅显式开启后监听，强 Bearer Token 鉴权）
-/// 同时支持：结构化 UI 控件树（uiautomator）+ 高清视觉截图（绕过 macOS 录屏权限限制）+ 中文输入 + 操控与装包
+/// 支持真机 USB / 无线真机 + 虚拟机双引擎自动路由，默认启用免 Root 内核级 `uinput` 拟人化触控（无 INJECTED 标记）
 @MainActor
 final class AgentAPIServer: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var port: Int = 18900
     @Published var allowLAN: Bool = false
+    @Published var humanizedInput: Bool = true {
+        didSet { UserDefaults.standard.set(humanizedInput, forKey: humanizedDefaultsKey) }
+    }
+    @Published var preferPhysicalDevice: Bool = true {
+        didSet { UserDefaults.standard.set(preferPhysicalDevice, forKey: preferPhysicalDefaultsKey) }
+    }
     @Published var bearerToken: String = ""
     @Published var statusText: String = "已关闭（默认不监听任何端口）"
     @Published var recentCalls: [AgentAPICallLog] = []
+
+    let touchEngine = HumanizedTouchEngine()
 
     private var listener: NWListener?
     private let networkQueue = DispatchQueue(label: "com.droidbox.agentapi", qos: .userInitiated)
     private let tokenFileURL = DroidBoxPaths.appSupportRoot.appendingPathComponent("agent_api_token")
     private let portDefaultsKey = "droidbox.agentapi.port"
     private let lanDefaultsKey = "droidbox.agentapi.allowLAN"
+    private let humanizedDefaultsKey = "droidbox.agentapi.humanizedInput"
+    private let preferPhysicalDefaultsKey = "droidbox.agentapi.preferPhysicalDevice"
 
     private weak var store: AppStore?
 
@@ -140,6 +150,12 @@ final class AgentAPIServer: ObservableObject {
             self.port = savedPort
         }
         self.allowLAN = UserDefaults.standard.bool(forKey: lanDefaultsKey)
+        if UserDefaults.standard.object(forKey: humanizedDefaultsKey) != nil {
+            self.humanizedInput = UserDefaults.standard.bool(forKey: humanizedDefaultsKey)
+        }
+        if UserDefaults.standard.object(forKey: preferPhysicalDefaultsKey) != nil {
+            self.preferPhysicalDevice = UserDefaults.standard.bool(forKey: preferPhysicalDefaultsKey)
+        }
         self.bearerToken = loadOrCreateToken()
     }
 
@@ -221,12 +237,14 @@ final class AgentAPIServer: ObservableObject {
     func stop() {
         listener?.cancel()
         listener = nil
+        touchEngine.stopAll()
         isRunning = false
         statusText = "已关闭（默认不监听任何端口）"
     }
 
     deinit {
         listener?.cancel()
+        touchEngine.stopAll()
     }
 
     func regenerateToken() {
@@ -239,29 +257,33 @@ final class AgentAPIServer: ObservableObject {
         recentCalls.removeAll()
     }
 
-    /// 生成可直接粘贴发给 Muse / AI Agent 的精简接入文档（含真实地址、Token 与全部端点）
+    /// 生成可直接粘贴发给 Muse / AI Agent 的精简接入文档（含真实地址、Token、真机优先与视觉抗风控策略）
     func buildAgentPromptGuide() -> String {
         let endpoint = (allowLAN ? (lanEndpointURL ?? localEndpointURL) : localEndpointURL)
         return """
-        # DroidBox 本地 AI 手机操控接口接入说明
+        # DroidBox AI 手机操控接口接入说明（真机 + 虚拟机双引擎 · 拟人触控版）
 
         - **服务地址**：`\(endpoint)`
         - **鉴权请求头**（所有 `/v1/*` 接口必填）：`Authorization: Bearer \(bearerToken)`
-        - **双模策略建议**：优先调用 `GET /v1/ui-tree` 读取界面控件树与精确中心坐标；若遇广告弹窗、图片价格卡片或控件树为空的 Flutter/Canvas 页面，调用 `GET /v1/screenshot?format=jpeg&maxWidth=720` 进行视觉识别。
+        - **风控与读屏核心策略（重要）**：
+          1. **真机优先**：先调用 `GET /v1/devices` 查看在线设备，优先选择 `kind: "physical_usb"` 或 `physical_wifi`（未传 `serial` 时接口也会自动优先路由到已连接真机）。可调用 `GET /v1/device-health` 查看风控体检评分。
+          2. **强风控 App 视觉优先**：操作出行、电商、社交等强风控 App 时，**优先使用 `GET /v1/screenshot?format=jpeg&maxWidth=720` 视觉读屏**，尽量少调或不调 `/v1/ui-tree`（避免高频拉起 `uiautomator` 增加自动化暴露特征）。
+          3. **内核级拟人触控已自动启用**：所有 `/v1/tap` 与 `/v1/swipe` 均自动通过免 Root 内核 `uinput` 触摸屏通道注入（正数 `deviceId`、无 `INJECTED` 标记），自带随机落点偏移、真实压感曲线、按压驻留与三次贝塞尔弧线滑动。建议每次点击间隔 1–3 秒，有元素框时可传 `bounds: [x1,y1,x2,y2]`。
 
         ## 可用接口清单
         1. `GET /health` — 连通性检查（无需鉴权）
-        2. `GET /v1/devices` — 查询在线虚拟机列表、屏幕分辨率与当前前台应用
-        3. `GET /v1/ui-tree?serial=emulator-5554&compact=true` — 获取页面控件树与每个元素的 `center: [x, y]` 坐标（`serial` 可省略，默认首台在线手机）
-        4. `GET /v1/screenshot?format=jpeg&maxWidth=720` — 获取手机实时画面（支持 `format=png|jpeg|base64`，响应头 `X-Screen-Width`/`X-Screen-Height` 为真实物理像素坐标）
-        5. `POST /v1/tap` — 点击/长按，JSON: `{"x": 540, "y": 1200, "normalized": false, "longPressMs": 0}`
-        6. `POST /v1/swipe` — 滑动，JSON: `{"x1": 540, "y1": 1800, "x2": 540, "y2": 600, "durationMs": 300}`
-        7. `POST /v1/key` — 按键，JSON: `{"key": "back" | "home" | "recents" | "enter" | "delete" | "wakeup"}`
-        8. `POST /v1/text` — 输入文本（原生支持中文与 Emoji），JSON: `{"text": "北京到上海机票", "clearFirst": false, "submit": true}`
-        9. `GET /v1/apps` — 列出已安装第三方应用包名
-        10. `POST /v1/app/launch` — 启动应用或打开链接，JSON: `{"package": "com.example.app"}` 或 `{"uri": "https://..."}`
-        11. `POST /v1/app/stop` — 停止应用，JSON: `{"package": "com.example.app"}`
-        12. `POST /v1/app/install` — 安装 APK，JSON: `{"apkPath": "/path/to/app.apk"}` 或 `{"url": "https://.../app.apk"}`
+        2. `GET /v1/devices` — 查询所有在线真机（USB/无线）与虚拟机、屏幕分辨率、风控等级与当前前台应用
+        3. `GET /v1/device-health?serial=...` — 实时防风控环境体检（硬件/GPU/签名/传感器/Root/内核触控通道评分）
+        4. `GET /v1/screenshot?format=jpeg&maxWidth=720` — 获取手机实时高清画面（推荐主控，支持 `format=png|jpeg|base64`，响应头 `X-Screen-Width`/`X-Screen-Height` 为真实物理像素）
+        5. `GET /v1/ui-tree?serial=...&compact=true` — 导出页面控件树与中心坐标（无强风控场景或纯文字列表辅助使用）
+        6. `POST /v1/tap` — 拟人点击/长按，JSON: `{"x": 540, "y": 1200, "bounds": [420,1150,660,1250], "normalized": false, "longPressMs": 0, "humanized": true}`
+        7. `POST /v1/swipe` — 拟人贝塞尔曲线滑动，JSON: `{"x1": 540, "y1": 1800, "x2": 540, "y2": 600, "durationMs": 320, "humanized": true}`
+        8. `POST /v1/key` — 按键，JSON: `{"key": "back" | "home" | "recents" | "enter" | "delete" | "wakeup"}`
+        9. `POST /v1/text` — 智能输入文本（ASCII 拟人节律键入 + 中文/Emoji 剪贴板粘贴），JSON: `{"text": "北京到上海机票", "clearFirst": false, "submit": true}`
+        10. `GET /v1/apps` — 列出已安装第三方应用包名与版本号
+        11. `POST /v1/app/launch` — 启动应用或打开链接，JSON: `{"package": "com.example.app"}` 或 `{"uri": "https://..."}`
+        12. `POST /v1/app/stop` — 停止应用，JSON: `{"package": "com.example.app"}`
+        13. `POST /v1/app/install` — 安装 APK，JSON: `{"apkPath": "/path/to/app.apk"}` 或 `{"url": "https://.../app.apk"}`
 
         ## 快速自检示例
         ```bash
@@ -381,8 +403,14 @@ final class AgentAPIServer: ObservableObject {
 
         // 1. 公开健康检查（不返回设备敏感信息）
         if req.method == "GET" && req.path == "/health" {
-            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.4.0"
-            return makeJSONResponse(status: 200, payload: ["ok": true, "service": "DroidBox Agent API", "version": ver])
+            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.0"
+            return makeJSONResponse(status: 200, payload: [
+                "ok": true,
+                "service": "DroidBox Agent API",
+                "version": ver,
+                "humanizedInput": humanizedInput,
+                "preferPhysicalDevice": preferPhysicalDevice
+            ])
         }
 
         // 2. 强 Bearer Token 鉴权（常量时间比对）
@@ -421,6 +449,12 @@ final class AgentAPIServer: ObservableObject {
         switch (req.method, req.path) {
         case ("GET", "/v1/devices"):
             return await handleListDevices()
+
+        case ("GET", "/v1/device-health"):
+            guard let target = await resolveTargetDevice(req.query["serial"]) else {
+                return noDeviceResponse()
+            }
+            return await handleDeviceHealth(device: target)
 
         case ("GET", "/v1/ui-tree"):
             guard let serial = await resolveTargetSerial(req.query["serial"]) else {
@@ -496,24 +530,65 @@ final class AgentAPIServer: ObservableObject {
 
     private func handleListDevices() async -> (Int, Data, String) {
         let adbService = store?.adbService ?? ADBService()
-        let serials = Array(await adbService.listOnlineEmulators()).sorted()
+        let connected = await adbService.listConnectedDevices()
+        let defaultSerial = pickDefaultSerial(from: connected)
         var devices: [[String: Any]] = []
-        for serial in serials {
-            let avdName = await adbService.getAVDName(serial: serial) ?? ""
-            let displayName = store?.instances.first(where: { $0.id == avdName })?.displayName ?? (avdName.isEmpty ? serial : avdName)
-            let (w, h, dpi) = await fetchScreenMetrics(serial: serial)
-            let focus = await fetchCurrentFocus(serial: serial)
-            devices.append([
-                "serial": serial,
+
+        for dev in connected where dev.isReady {
+            var displayName = dev.displayName
+            var avdName = ""
+            if !dev.isPhysical {
+                avdName = await adbService.getAVDName(serial: dev.serial) ?? ""
+                displayName = store?.instances.first(where: { $0.id == avdName })?.displayName ?? (avdName.isEmpty ? dev.serial : avdName)
+            }
+            let (w, h, dpi, rot) = await fetchScreenMetricsAndRotation(serial: dev.serial)
+            let focus = await fetchCurrentFocus(serial: dev.serial)
+            var item: [String: Any] = [
+                "serial": dev.serial,
+                "kind": dev.kind.rawValue,
+                "isPhysical": dev.isPhysical,
+                "riskLevel": dev.isPhysical ? "low_real_device" : "high_emulator",
+                "recommended": dev.serial == defaultSerial,
                 "avdName": avdName,
                 "displayName": displayName,
+                "manufacturer": dev.manufacturer,
+                "model": dev.model,
+                "androidVersion": dev.androidVersion,
                 "width": w,
                 "height": h,
                 "dpi": dpi,
+                "rotation": rot,
                 "currentFocus": focus
-            ])
+            ]
+            if let bat = dev.batteryLevel {
+                item["batteryLevel"] = bat
+            }
+            devices.append(item)
         }
-        return (200, makeJSONResponse(status: 200, payload: ["ok": true, "devices": devices]), "发现 \(devices.count) 台在线手机")
+        let physCount = devices.filter { ($0["isPhysical"] as? Bool) == true }.count
+        return (200, makeJSONResponse(status: 200, payload: [
+            "ok": true,
+            "defaultSerial": defaultSerial ?? "",
+            "humanizedInput": humanizedInput,
+            "preferPhysicalDevice": preferPhysicalDevice,
+            "devices": devices
+        ]), "发现 \(devices.count) 台在线设备（含 \(physCount) 台真机）")
+    }
+
+    private func handleDeviceHealth(device: ConnectedAndroidDevice) async -> (Int, Data, String) {
+        let adbService = store?.adbService ?? ADBService()
+        let report = await adbService.auditDeviceAntiBotHealth(
+            serial: device.serial,
+            isPhysical: device.isPhysical,
+            touchEngine: touchEngine
+        )
+        let encoder = JSONEncoder()
+        if let raw = try? encoder.encode(report),
+           var dict = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
+            dict["ok"] = true
+            return (200, makeJSONResponse(status: 200, payload: dict), "\(device.serial) 风控体检 \(report.score)分 (\(report.touchEngineTier))")
+        }
+        return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": "Failed to encode audit report"]), "体检编码失败")
     }
 
     private func handleUITree(serial: String, compact: Bool, includeRaw: Bool) async -> (Int, Data, String) {
@@ -612,26 +687,50 @@ final class AgentAPIServer: ObservableObject {
     }
 
     private func handleTap(serial: String, body: [String: Any]) async -> (Int, Data, String) {
-        guard let rawX = numberValue(body["x"]), let rawY = numberValue(body["y"]) else {
-            return (400, makeJSONResponse(status: 400, payload: ["ok": false, "error": "Missing numeric x/y"]), "缺少坐标")
-        }
-        let normalized = (body["normalized"] as? Bool) ?? false
-        let (w, h, _) = normalized ? await fetchScreenMetrics(serial: serial) : (1, 1, 0)
-        let px = normalized ? Int((rawX * Double(w)).rounded()) : Int(rawX.rounded())
-        let py = normalized ? Int((rawY * Double(h)).rounded()) : Int(rawY.rounded())
-        let longPressMs = Int(numberValue(body["longPressMs"]) ?? 0)
+        let boundsArr: [Int]? = (body["bounds"] as? [Any])?.compactMap { numberValue($0).map { Int($0.rounded()) } }
+        let validBounds: [Int]? = (boundsArr?.count == 4) ? boundsArr : nil
 
-        let adb = DroidBoxPaths.adbPath.path
-        let res: ShellResult
-        if longPressMs >= 200 {
-            res = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "swipe", "\(px)", "\(py)", "\(px)", "\(py)", "\(min(longPressMs, 5000))"])
+        let rawX: Double
+        let rawY: Double
+        if let bx = numberValue(body["x"]), let by = numberValue(body["y"]) {
+            rawX = bx
+            rawY = by
+        } else if let b = validBounds {
+            rawX = Double(b[0] + b[2]) * 0.5
+            rawY = Double(b[1] + b[3]) * 0.5
         } else {
-            res = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "tap", "\(px)", "\(py)"])
+            return (400, makeJSONResponse(status: 400, payload: ["ok": false, "error": "Missing numeric x/y or bounds"]), "缺少坐标")
         }
-        guard res.isSuccess else {
-            return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": res.combinedOutput]), "点击失败")
+
+        let normalized = (body["normalized"] as? Bool) ?? false
+        let (w, h, _, rot) = await fetchScreenMetricsAndRotation(serial: serial)
+        let px = normalized ? (rawX * Double(w)) : rawX
+        let py = normalized ? (rawY * Double(h)) : rawY
+        let longPressMs = Int(numberValue(body["longPressMs"]) ?? 0)
+        let useHumanized = (body["humanized"] as? Bool) ?? humanizedInput
+
+        let result = await touchEngine.performTap(
+            serial: serial,
+            x: px,
+            y: py,
+            bounds: normalized ? nil : validBounds,
+            screenWidth: w,
+            screenHeight: h,
+            rotation: rot,
+            longPressMs: longPressMs,
+            humanized: useHumanized
+        )
+        guard result.success else {
+            return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": "Touch injection failed", "engine": result.engine]), "点击失败")
         }
-        return (200, makeJSONResponse(status: 200, payload: ["ok": true, "serial": serial, "x": px, "y": py]), "\(serial) tap (\(px), \(py))")
+        return (200, makeJSONResponse(status: 200, payload: [
+            "ok": true,
+            "serial": serial,
+            "x": result.actualX,
+            "y": result.actualY,
+            "engine": result.engine,
+            "humanized": useHumanized
+        ]), "\(serial) \(result.detail)")
     }
 
     private func handleSwipe(serial: String, body: [String: Any]) async -> (Int, Data, String) {
@@ -640,21 +739,32 @@ final class AgentAPIServer: ObservableObject {
             return (400, makeJSONResponse(status: 400, payload: ["ok": false, "error": "Missing numeric x1/y1/x2/y2"]), "缺少滑动坐标")
         }
         let normalized = (body["normalized"] as? Bool) ?? false
-        let (w, h, _) = normalized ? await fetchScreenMetrics(serial: serial) : (1, 1, 0)
-        let x1 = normalized ? Int((rx1 * Double(w)).rounded()) : Int(rx1.rounded())
-        let y1 = normalized ? Int((ry1 * Double(h)).rounded()) : Int(ry1.rounded())
-        let x2 = normalized ? Int((rx2 * Double(w)).rounded()) : Int(rx2.rounded())
-        let y2 = normalized ? Int((ry2 * Double(h)).rounded()) : Int(ry2.rounded())
-        let dur = max(50, min(3000, Int(numberValue(body["durationMs"]) ?? 300)))
+        let (w, h, _, rot) = await fetchScreenMetricsAndRotation(serial: serial)
+        let x1 = normalized ? (rx1 * Double(w)) : rx1
+        let y1 = normalized ? (ry1 * Double(h)) : ry1
+        let x2 = normalized ? (rx2 * Double(w)) : rx2
+        let y2 = normalized ? (ry2 * Double(h)) : ry2
+        let dur = max(80, min(3500, Int(numberValue(body["durationMs"]) ?? 320)))
+        let useHumanized = (body["humanized"] as? Bool) ?? humanizedInput
 
-        let res = await ShellRunner.run(
-            executable: DroidBoxPaths.adbPath.path,
-            arguments: ["-s", serial, "shell", "input", "swipe", "\(x1)", "\(y1)", "\(x2)", "\(y2)", "\(dur)"]
+        let result = await touchEngine.performSwipe(
+            serial: serial,
+            x1: x1, y1: y1, x2: x2, y2: y2,
+            screenWidth: w,
+            screenHeight: h,
+            rotation: rot,
+            durationMs: dur,
+            humanized: useHumanized
         )
-        guard res.isSuccess else {
-            return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": res.combinedOutput]), "滑动失败")
+        guard result.success else {
+            return (500, makeJSONResponse(status: 500, payload: ["ok": false, "error": "Swipe injection failed", "engine": result.engine]), "滑动失败")
         }
-        return (200, makeJSONResponse(status: 200, payload: ["ok": true, "serial": serial]), "\(serial) swipe (\(x1),\(y1))->(\(x2),\(y2))")
+        return (200, makeJSONResponse(status: 200, payload: [
+            "ok": true,
+            "serial": serial,
+            "engine": result.engine,
+            "humanized": useHumanized
+        ]), "\(serial) \(result.detail)")
     }
 
     private func handleKey(serial: String, body: [String: Any]) async -> (Int, Data, String) {
@@ -700,10 +810,16 @@ final class AgentAPIServer: ObservableObject {
         }
 
         let adbService = store?.adbService ?? ADBService()
-        let methodUsed = await adbService.inputTextSmart(serial: serial, text: text, autoPasteUnicode: true, onLog: onLog)
+        let methodUsed = await adbService.inputTextSmart(
+            serial: serial,
+            text: text,
+            autoPasteUnicode: true,
+            humanizedTyping: humanizedInput,
+            onLog: onLog
+        )
 
         if submit {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: UInt64.random(in: 120_000_000...240_000_000))
             _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "input", "keyevent", "66"])
         }
 
@@ -718,7 +834,7 @@ final class AgentAPIServer: ObservableObject {
     private func handleListApps(serial: String) async -> (Int, Data, String) {
         let adbService = store?.adbService ?? ADBService()
         let apps = await adbService.listInstalledUserApps(serial: serial)
-        let list = apps.map { ["package": $0.packageName, "apkPath": $0.apkPath] }
+        let list = apps.map { ["package": $0.packageName, "versionName": $0.versionName, "apkPath": $0.apkPath] }
         return (200, makeJSONResponse(status: 200, payload: ["ok": true, "serial": serial, "count": list.count, "apps": list]), "\(serial) 已装 \(list.count) 个应用")
     }
 
@@ -780,35 +896,75 @@ final class AgentAPIServer: ObservableObject {
         return (400, makeJSONResponse(status: 400, payload: ["ok": false, "error": "Provide apkPath or url"]), "缺少 apkPath/url")
     }
 
-    // MARK: - 设备辅助查询与图像缩放
+    // MARK: - 设备辅助查询与图像缩放（支持真机优先路由）
+
+    private func pickDefaultSerial(from devices: [ConnectedAndroidDevice]) -> String? {
+        let ready = devices.filter { $0.isReady }
+        guard !ready.isEmpty else { return nil }
+        if preferPhysicalDevice, let phys = ready.first(where: { $0.isPhysical }) {
+            return phys.serial
+        }
+        return ready.first?.serial
+    }
+
+    private func resolveTargetDevice(_ requested: String?) async -> ConnectedAndroidDevice? {
+        let adbService = store?.adbService ?? ADBService()
+        let ready = (await adbService.listConnectedDevices()).filter { $0.isReady }
+        guard !ready.isEmpty else { return nil }
+        if let req = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty {
+            return ready.first(where: { $0.serial == req })
+        }
+        if preferPhysicalDevice, let phys = ready.first(where: { $0.isPhysical }) {
+            return phys
+        }
+        return ready.first
+    }
 
     private func resolveTargetSerial(_ requested: String?) async -> String? {
-        let adbService = store?.adbService ?? ADBService()
-        let online = Array(await adbService.listOnlineEmulators()).sorted()
-        guard !online.isEmpty else { return nil }
-        if let req = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty {
-            return online.contains(req) ? req : nil
-        }
-        return online.first
+        await resolveTargetDevice(requested)?.serial
     }
 
     private func noDeviceResponse() -> (Int, Data, String) {
-        (404, makeJSONResponse(status: 404, payload: ["ok": false, "error": "No matching online Android VM found. Please start a VM in DroidBox first."]), "无在线虚拟机")
+        (404, makeJSONResponse(status: 404, payload: ["ok": false, "error": "No online Android physical phone or VM found. Plug in an Android phone (USB debugging on) or start a VM in DroidBox."]), "无在线设备")
     }
 
     private func fetchScreenMetrics(serial: String) async -> (Int, Int, Int) {
+        let (w, h, dpi, _) = await fetchScreenMetricsAndRotation(serial: serial)
+        return (w, h, dpi)
+    }
+
+    private func fetchScreenMetricsAndRotation(serial: String) async -> (Int, Int, Int, Int) {
         let adb = DroidBoxPaths.adbPath.path
-        let out = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "wm size; wm density"]).stdout
-        var w = 1080, h = 2400, dpi = 440
+        let out = await ShellRunner.run(
+            executable: adb,
+            arguments: ["-s", serial, "shell", "wm size; wm density; dumpsys window displays 2>/dev/null | grep -E 'SurfaceOrientation|mCurrentOrientation|rotation=' | head -n 4"]
+        ).stdout
+        var physW = 1080, physH = 2400, dpi = 440, rotation = 0
         if let m = out.range(of: #"([0-9]+)x([0-9]+)"#, options: .regularExpression) {
             let parts = out[m].split(separator: "x").compactMap { Int($0) }
-            if parts.count == 2 { w = parts[0]; h = parts[1] }
+            if parts.count == 2 { physW = parts[0]; physH = parts[1] }
         }
         if let d = out.range(of: #"density:\s*([0-9]+)"#, options: .regularExpression) {
             let digits = out[d].filter(\.isNumber)
             if let v = Int(digits) { dpi = v }
         }
-        return (w, h, dpi)
+        let rotPatterns = [
+            #"SurfaceOrientation:\s*([0-3])"#,
+            #"mCurrentOrientation=([0-3])"#,
+            #"rotation\s*([0-3])"#,
+            #"rotation=([0-3])"#
+        ]
+        for pat in rotPatterns {
+            if let m = out.range(of: pat, options: .regularExpression),
+               let digit = out[m].last, let val = Int(String(digit)) {
+                rotation = val
+                break
+            }
+        }
+        // 横屏时当前显示宽高互换
+        let curW = (rotation == 1 || rotation == 3) ? max(physW, physH) : min(physW, physH)
+        let curH = (rotation == 1 || rotation == 3) ? min(physW, physH) : max(physW, physH)
+        return (curW, curH, dpi, rotation)
     }
 
     private func fetchCurrentFocus(serial: String) async -> String {

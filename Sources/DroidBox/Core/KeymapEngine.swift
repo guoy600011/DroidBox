@@ -29,6 +29,11 @@ final class KeymapEngine: ObservableObject {
     private var targetSerial: String?
     private var targetPort: Int?
     private var targetAvdHint: String?
+    private var hasFetchedAxisBounds = false
+    private var isFetchingGeometry = false
+    private var lastADBGeometryPoll: Date = .distantPast
+    private var cachedMaxX: Int = 32767
+    private var cachedMaxY: Int = 32767
 
     // 摇杆状态（固定使用 Slot 0）
     private var pressedWASD: Set<UInt16> = []
@@ -62,6 +67,9 @@ final class KeymapEngine: ObservableObject {
         self.targetPort = consolePort
         self.targetAvdHint = avdHint
         self.activeProfile = profile
+        self.hasFetchedAxisBounds = false
+        self.isFetchingGeometry = false
+        self.lastADBGeometryPoll = .distantPast
         assignSlots(for: profile)
 
         guard checkAccessibilityPermission(prompt: true) else {
@@ -151,12 +159,43 @@ final class KeymapEngine: ObservableObject {
         let tracked = windowTracker.findEmulatorWindow(matchingName: targetAvdHint)
         onWindowFrameChanged?(tracked)
 
-        if let serial = targetSerial {
-            Task {
+        // 窗口坐标每 0.4s 纯本地追踪，但 ADB 旋转角限流为每 2.5s 且防重入（轴最大值仅启动时读取一次），杜绝高频子进程堆积
+        guard let serial = targetSerial, !isFetchingGeometry else { return }
+        let now = Date()
+        guard !hasFetchedAxisBounds || now.timeIntervalSince(lastADBGeometryPoll) >= 2.5 else { return }
+        isFetchingGeometry = true
+        lastADBGeometryPoll = now
+        let needAxisBounds = !hasFetchedAxisBounds
+
+        Task {
+            defer { self.isFetchingGeometry = false }
+            if needAxisBounds {
                 let geo = await adbService.fetchTouchGeometry(serial: serial)
+                self.cachedMaxX = geo.maxX
+                self.cachedMaxY = geo.maxY
+                self.hasFetchedAxisBounds = true
                 touchInjector.updateGeometry(maxX: geo.maxX, maxY: geo.maxY, rotation: geo.rotation)
                 for (_, inj) in syncedInjectors {
                     inj.updateGeometry(maxX: geo.maxX, maxY: geo.maxY, rotation: geo.rotation)
+                }
+            } else {
+                // 仅轻量查询旋转角，不再反复跑重型的 `getevent -lp`
+                let rotRes = await ShellRunner.run(
+                    executable: DroidBoxPaths.adbPath.path,
+                    arguments: ["-s", serial, "shell", "dumpsys window displays | grep -E 'SurfaceOrientation|mCurrentOrientation|rotation=' | head -n 4"]
+                )
+                var rotation = 0
+                let patterns = [#"SurfaceOrientation:\s*([0-3])"#, #"mCurrentOrientation=([0-3])"#, #"rotation\s*([0-3])"#, #"rotation=([0-3])"#]
+                for pat in patterns {
+                    if let m = rotRes.stdout.range(of: pat, options: .regularExpression),
+                       let digit = rotRes.stdout[m].last, let val = Int(String(digit)) {
+                        rotation = val
+                        break
+                    }
+                }
+                touchInjector.updateGeometry(maxX: self.cachedMaxX, maxY: self.cachedMaxY, rotation: rotation)
+                for (_, inj) in syncedInjectors {
+                    inj.updateGeometry(maxX: self.cachedMaxX, maxY: self.cachedMaxY, rotation: rotation)
                 }
             }
         }
@@ -242,10 +281,17 @@ final class KeymapEngine: ObservableObject {
     private func handleKeyEventSync(keyCode: UInt16, isDown: Bool, isAutoRepeat: Bool) -> Bool {
         guard isActive, !isEditMode else { return false }
 
-        // 仅当 Android Emulator 窗口处于前台时才拦截映射，避免影响你在其他软件正常打字！
+        // 仅当 Android 手机画面窗口（DroidBox Phone / scrcpy 或原生 Emulator）处于前台时才拦截映射，避免影响其他软件打字！
         let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontBundleId = frontApp?.bundleIdentifier?.lowercased() ?? ""
         let frontName = frontApp?.localizedName?.lowercased() ?? ""
-        let isEmulatorFocused = frontName.contains("qemu") || frontName.contains("emulator") || frontName.contains("android")
+        let isEmulatorFocused = frontBundleId == "com.droidbox.display" ||
+                                frontName.contains("droidbox phone") ||
+                                frontName.contains("droidboxdisplay") ||
+                                frontName.contains("scrcpy") ||
+                                frontName.contains("qemu") ||
+                                frontName.contains("emulator") ||
+                                frontName.contains("android")
         guard isEmulatorFocused else { return false }
 
         // 1. 检查 WASD 虚拟摇杆

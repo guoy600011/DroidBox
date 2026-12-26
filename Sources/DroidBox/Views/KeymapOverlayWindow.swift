@@ -59,6 +59,9 @@ final class KeymapOverlayWindowController {
             engine: engine,
             onProfileUpdated: { [weak self] updated in
                 self?.onProfileChanged?(updated)
+            },
+            onExitEditMode: { [weak self] in
+                self?.setEditMode(false)
             }
         )
         p.contentView = NSHostingView(rootView: rootView)
@@ -70,6 +73,7 @@ final class KeymapOverlayWindowController {
 struct KeymapOverlayHUDView: View {
     @ObservedObject var engine: KeymapEngine
     let onProfileUpdated: (KeymapProfile) -> Void
+    let onExitEditMode: () -> Void
 
     var body: some View {
         GeometryReader { geo in
@@ -86,6 +90,7 @@ struct KeymapOverlayHUDView: View {
                                 .font(.system(size: 12, weight: .semibold))
                             Button("完成并保存") {
                                 engine.isEditMode = false
+                                onExitEditMode()
                                 onProfileUpdated(engine.activeProfile)
                             }
                             .buttonStyle(.borderedProminent)

@@ -4,6 +4,8 @@ import AppKit
 final class AgentAPIUIState: ObservableObject {
     @Published var revealToken: Bool = false
     @Published var portText: String = "18900"
+    @Published var isAuditing: Bool = false
+    @Published var auditReport: DeviceRiskAuditReport?
 }
 
 struct AgentAPIView: View {
@@ -16,6 +18,24 @@ struct AgentAPIView: View {
         return "\(server.bearerToken.prefix(6))••••••••••••••••••••\(server.bearerToken.suffix(6))"
     }
 
+    private var readyPhysicalDevices: [ConnectedAndroidDevice] {
+        store.physicalDevices.filter { $0.isReady }
+    }
+
+    private var activeDefaultDeviceSummary: (title: String, isPhysical: Bool, serial: String?) {
+        if server.preferPhysicalDevice, let phys = readyPhysicalDevices.first {
+            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial)
+        }
+        if let inst = store.instances.first(where: { store.runtimeStates[$0.id]?.isRunning == true }),
+           let serial = store.runtimeStates[inst.id]?.serial {
+            return ("\(inst.displayName) (虚拟机 · \(serial))", false, serial)
+        }
+        if let phys = readyPhysicalDevices.first {
+            return ("\(phys.displayName) (\(phys.kind.label))", true, phys.serial)
+        }
+        return ("当前无在线真机或虚拟机", false, nil)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -23,7 +43,7 @@ struct AgentAPIView: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text("本地 AI 手机操控接口")
+                            Text("AI 手机操控接口（真机 + 虚拟机双引擎）")
                                 .font(.title2.bold())
                             Text(server.isRunning ? "运行中" : "已关闭")
                                 .font(.caption.bold())
@@ -32,7 +52,7 @@ struct AgentAPIView: View {
                                 .background(server.isRunning ? Color.green.opacity(0.18) : Color.secondary.opacity(0.16), in: Capsule())
                                 .foregroundColor(server.isRunning ? .green : .secondary)
                         }
-                        Text("供 Muse、OpenClaw 或任意 AI Agent 安全接管手机：支持原生控件树（精确坐标不抢鼠标）+ 高清截图视觉兜底 + 原生中文输入。默认关闭，开启后强 Bearer Token 鉴权。")
+                        Text("插上一台二手不 Root 安卓真机即可自动接管，默认走免 Root 内核级 uinput 拟人触控（无 INJECTED 标记 + 随机落点 + 贝塞尔曲线），供 AI 助手稳健操作各类主流 App。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -64,25 +84,115 @@ struct AgentAPIView: View {
                     }
                 }
 
+                // 当前路由目标与抗风控体检卡片
+                let target = activeDefaultDeviceSummary
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: target.isPhysical ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                            .font(.title3)
+                            .foregroundColor(target.serial == nil ? .secondary : (target.isPhysical ? .green : .orange))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("默认路由设备：\(target.title)")
+                                    .font(.subheadline.bold())
+                                if target.serial != nil {
+                                    Text(target.isPhysical ? "真机低风险" : "模拟器高风险")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background((target.isPhysical ? Color.green : Color.orange).opacity(0.18), in: Capsule())
+                                        .foregroundColor(target.isPhysical ? .green : .orange)
+                                }
+                            }
+                            Text(
+                                target.isPhysical
+                                    ? "已连接物理真机：具备真实芯片、GPU、传感器与硬件证明链，配合内核拟人触控与视觉读屏，适合出行/电商/社交等强风控场景。"
+                                    : "当前仅检测到虚拟机（或未插真机）：若要让 AI 助手操作强风控主流 App，强烈建议 USB 插入一台不 Root 安卓真机，DroidBox 会自动无缝优先切换。"
+                            )
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        }
+                        Spacer()
+
+                        Button {
+                            runHealthAudit(serial: target.serial, isPhysical: target.isPhysical)
+                        } label: {
+                            Label(ui.isAuditing ? "体检中..." : "防风控体检", systemImage: "stethoscope")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(target.serial == nil || ui.isAuditing)
+                    }
+
+                    if let report = ui.auditReport {
+                        Divider()
+                        HStack {
+                            Text("防风控评分：\(report.score) / 100 · \(report.grade)")
+                                .font(.caption.bold())
+                                .foregroundColor(report.score >= 80 ? .green : (report.score >= 55 ? .orange : .red))
+                            Spacer()
+                            Text("触控通道：\(report.touchEngineTier)")
+                                .font(.caption2.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                        Text(report.summary)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                            ForEach(report.items) { item in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: item.status == "pass" ? "checkmark.circle.fill" : (item.status == "warn" ? "exclamationmark.triangle.fill" : "xmark.octagon.fill"))
+                                        .font(.caption)
+                                        .foregroundColor(item.status == "pass" ? .green : (item.status == "warn" ? .orange : .red))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.title).font(.caption.bold())
+                                        Text(item.value)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(7)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background((target.isPhysical ? Color.green : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke((target.isPhysical ? Color.green : Color.orange).opacity(0.24), lineWidth: 1))
+
                 // 配置与安全卡片
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 14) {
-                        HStack(spacing: 6) {
-                            Text("监听端口：")
-                                .font(.caption.bold())
-                                .foregroundColor(.secondary)
-                            TextField("18900", text: $ui.portText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 84)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 14) {
+                            HStack(spacing: 6) {
+                                Text("监听端口：")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                TextField("18900", text: $ui.portText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 84)
+                                    .disabled(server.isRunning)
+                                    .onAppear { ui.portText = "\(server.port)" }
+                            }
+
+                            Toggle("允许局域网设备访问（默认仅本机 127.0.0.1）", isOn: $server.allowLAN)
+                                .font(.caption)
                                 .disabled(server.isRunning)
-                                .onAppear { ui.portText = "\(server.port)" }
+
+                            Spacer()
                         }
 
-                        Toggle("允许局域网设备访问（默认仅本机 127.0.0.1，需跨机连接时再勾选）", isOn: $server.allowLAN)
-                            .font(.caption)
-                            .disabled(server.isRunning)
-
-                        Spacer()
+                        HStack(spacing: 18) {
+                            Toggle("启用免 Root 内核拟人触控（uinput 无 INJECTED 标记 + 随机落点 + 贝塞尔曲线）", isOn: $server.humanizedInput)
+                                .font(.caption)
+                            Toggle("默认优先路由到已连接的物理真机", isOn: $server.preferPhysicalDevice)
+                                .font(.caption)
+                            Spacer()
+                        }
                     }
 
                     Divider()
@@ -154,7 +264,7 @@ struct AgentAPIView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            copyString(server.buildAgentPromptGuide(), toast: "📋 已复制完整接入指南（含地址与令牌），直接粘贴发给 Muse / AI 即可使用！")
+                            copyString(server.buildAgentPromptGuide(), toast: "📋 已复制完整接入指南（含真机/视觉防风控策略与令牌），直接发给 Muse 即可！")
                         } label: {
                             Label("一键复制给 Muse / AI 的完整接入指南", systemImage: "doc.on.clipboard.fill")
                         }
@@ -176,12 +286,12 @@ struct AgentAPIView: View {
                         .font(.subheadline.bold())
 
                     VStack(alignment: .leading, spacing: 5) {
-                        endpointRow("GET", "/v1/devices", "查询在线手机列表、物理分辨率与当前前台界面")
-                        endpointRow("GET", "/v1/ui-tree", "导出结构化页面控件树 + 按钮中心坐标（主控模式，不抢鼠标）")
-                        endpointRow("GET", "/v1/screenshot", "获取高清手机原图/压缩 JPEG/Base64（视觉兜底，免录屏权限）")
-                        endpointRow("POST", "/v1/tap  |  /v1/swipe  |  /v1/key", "精确点击、长按、滑动、返回/主页/回车等按键")
-                        endpointRow("POST", "/v1/text", "智能输入文本（原生支持中文、Emoji、自动清空与回车提交）")
-                        endpointRow("GET/POST", "/v1/apps  |  /v1/app/launch  |  /stop  |  /install", "应用列表、启动/深链、强停与本地/URL 静默装包")
+                        endpointRow("GET", "/v1/devices  |  /v1/device-health", "列出在线真机/虚拟机与风控等级；实时硬件/GPU/触控通道体检")
+                        endpointRow("GET", "/v1/screenshot", "视觉主控：高清原图/压缩 JPEG/Base64（强风控 App 推荐优先走视觉）")
+                        endpointRow("GET", "/v1/ui-tree", "导出页面控件树与中心坐标（辅助定位，强风控页面建议少调用）")
+                        endpointRow("POST", "/v1/tap  |  /v1/swipe  |  /v1/key", "内核 uinput 拟人点击（支持 bounds 偏移）、贝塞尔弧线滑动与实体按键")
+                        endpointRow("POST", "/v1/text", "ASCII 拟人节律键入 + 中文/Emoji 剪贴板粘贴、清空与提交")
+                        endpointRow("GET/POST", "/v1/apps  |  /v1/app/launch  |  /stop  |  /install", "应用列表（含版本号）、启动/深链、强停与本地/URL 装包")
                     }
                     .padding(12)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
@@ -201,7 +311,7 @@ struct AgentAPIView: View {
                     }
 
                     if server.recentCalls.isEmpty {
-                        Text("开启服务后，AI 对手机发起的每一次读取、截图、点击、输入或装包操作都会实时显示在这里，随时点击顶部「停止服务」即可立即切断。")
+                        Text("开启服务后，AI 对真机或虚拟机发起的每一次读屏、拟人点击、滑动、输入或装包操作都会实时显示在这里，随时点击顶部「停止服务」即可立即切断。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .padding(14)
@@ -246,6 +356,23 @@ struct AgentAPIView: View {
         }
     }
 
+    private func runHealthAudit(serial: String?, isPhysical: Bool) {
+        guard let serial else { return }
+        ui.isAuditing = true
+        Task {
+            let report = await store.adbService.auditDeviceAntiBotHealth(
+                serial: serial,
+                isPhysical: isPhysical,
+                touchEngine: server.touchEngine
+            )
+            await MainActor.run {
+                ui.auditReport = report
+                ui.isAuditing = false
+                store.appendLog("🩺 防风控体检完成 [\(serial)]：\(report.score)/100 (\(report.grade))")
+            }
+        }
+    }
+
     private func endpointRow(_ method: String, _ path: String, _ desc: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(method)
@@ -254,7 +381,7 @@ struct AgentAPIView: View {
                 .foregroundColor(.accentColor)
             Text(path)
                 .font(.caption.monospaced())
-                .frame(minWidth: 220, alignment: .leading)
+                .frame(minWidth: 230, alignment: .leading)
             Text(desc)
                 .font(.caption)
                 .foregroundColor(.secondary)

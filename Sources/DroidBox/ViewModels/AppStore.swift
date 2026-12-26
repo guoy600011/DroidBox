@@ -34,11 +34,15 @@ final class AppStore: ObservableObject {
     @Published var toolchainStatus = ToolchainStatus()
     @Published var instances: [VMInstanceConfig] = []
     @Published var selectedInstanceId: String?
+    @Published var physicalDevices: [ConnectedAndroidDevice] = []
+    @Published var selectedPhysicalSerial: String?
     @Published var runtimeStates: [String: VMRuntimeState] = [:]
     @Published var snapshotsByInstance: [String: [VMSnapshotInfo]] = [:]
     @Published var installedAppsByInstance: [String: [ADBService.InstalledAppInfo]] = [:]
+    @Published var installedAppsBySerial: [String: [ADBService.InstalledAppInfo]] = [:]
     @Published var resourceUsageByInstance: [String: EmulatorWindowTracker.VMResourceUsage] = [:]
     @Published var recordingInstances: Set<String> = []
+    @Published var recordingSerials: Set<String> = []
     @Published var syncKeymapToAllRunning: Bool = false
 
     // 安装/下载任务进度与国内免梯直连通道
@@ -49,7 +53,17 @@ final class AppStore: ObservableObject {
     @Published var downloadingImagePackages: Set<String> = []
     @Published var installingAppPackages: Set<String> = []
     @Published var appInstallStatusText: [String: String] = [:]
+    @Published var appDownloadProgress: [String: Double] = [:]
     @Published var isBusyOperation = false
+
+    // 持久化「搜索安装 App」状态（切换侧栏页签不丢失搜索结果、版本比对与下载进度）
+    @Published var appSearchQuery: String = ""
+    @Published var appSearchSource: AppSearchSource = .chinaMainstream
+    @Published var appSearchResults: [AppSearchResult] = []
+    @Published var appLatestVersionByPackage: [String: String] = [:]
+    @Published var appSearchErrorMessage: String?
+    @Published var isSearchingApps: Bool = false
+    @Published var appSearchTargetSerial: String = ""
     @Published var toastMessage: String?
     @Published var showFeedbackSheet = false
     @Published var isInstallingScrcpy = false
@@ -80,6 +94,7 @@ final class AppStore: ObservableObject {
     private var pollTickCount = 0
     private var updateCancellable: AnyCancellable?
     private var agentCancellable: AnyCancellable?
+    private var appDownloadTasks: [String: Task<Void, Never>] = [:]
 
     init() {
         try? DroidBoxPaths.ensureDirectoriesExist()
@@ -103,6 +118,11 @@ final class AppStore: ObservableObject {
     var selectedInstance: VMInstanceConfig? {
         guard let id = selectedInstanceId else { return instances.first }
         return instances.first(where: { $0.id == id }) ?? instances.first
+    }
+
+    var selectedPhysicalDevice: ConnectedAndroidDevice? {
+        guard let serial = selectedPhysicalSerial else { return nil }
+        return physicalDevices.first(where: { $0.serial == serial })
     }
 
     var selectedKeymapProfile: KeymapProfile {
@@ -631,56 +651,192 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// 在目标手机上直接打开已安装的应用并置顶显示手机窗口
+    /// 在指定设备（真机或虚拟机）上直接打开已安装的应用并置顶画面
+    func openInstalledApp(packageName: String, displayName: String, serial: String, targetName: String) {
+        Task {
+            await adbService.launchApp(serial: serial, packageName: packageName) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if let vm = instances.first(where: { runtimeStates[$0.id]?.serial == serial }) {
+                openCleanDisplay(for: vm)
+            } else if let phys = physicalDevices.first(where: { $0.serial == serial }) {
+                openCleanDisplayForPhysicalDevice(phys)
+            }
+            showToast("🚀 已在「\(targetName)」打开 \(displayName)")
+        }
+    }
+
+    /// 在目标虚拟机上直接打开已安装的应用并置顶显示手机窗口
     func openInstalledApp(packageName: String, displayName: String, on config: VMInstanceConfig) {
         guard let serial = runtimeStates[config.id]?.serial else {
             showToast("请先启动虚拟机「\(config.displayName)」")
             return
         }
-        Task {
-            await adbService.launchApp(serial: serial, packageName: packageName) { line in
-                Task { @MainActor in self.appendLog(line) }
-            }
-            openCleanDisplay(for: config)
-            showToast("🚀 已在「\(config.displayName)」打开 \(displayName)")
-        }
+        openInstalledApp(packageName: packageName, displayName: displayName, serial: serial, targetName: config.displayName)
     }
 
-    /// 从内置应用搜索中心一键下载纯净 APK 并安装/更新到指定运行中的手机
+    /// 取消正在进行的 App 下载任务并清理临时分片
+    func cancelAppDownload(packageName: String) {
+        if let task = appDownloadTasks.removeValue(forKey: packageName) {
+            task.cancel()
+        }
+        installingAppPackages.remove(packageName)
+        appInstallStatusText.removeValue(forKey: packageName)
+        appDownloadProgress.removeValue(forKey: packageName)
+        appendLog("⏹ 已取消下载：\(packageName)")
+        showToast("已取消下载")
+    }
+
+    /// 从内置应用搜索中心一键 6 线程下载 64 位纯净 APK 并安装/更新到指定真机或虚拟机
+    func downloadAndInstallApp(
+        _ app: AppSearchResult,
+        toSerial serial: String,
+        targetName: String,
+        isUpdate: Bool = false
+    ) {
+        guard !installingAppPackages.contains(app.packageName) else { return }
+        installingAppPackages.insert(app.packageName)
+        appDownloadProgress[app.packageName] = 0.02
+        appInstallStatusText[app.packageName] = isUpdate ? "解析新版 64 位直链..." : "解析 64 位直链..."
+
+        let pkg = app.packageName
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.appDownloadTasks.removeValue(forKey: pkg)
+                self.installingAppPackages.remove(pkg)
+                self.appInstallStatusText.removeValue(forKey: pkg)
+                self.appDownloadProgress.removeValue(forKey: pkg)
+            }
+            do {
+                let apkURL = try await self.appStoreService.downloadCleanAPK(
+                    for: app,
+                    onProgress: { frac, text in
+                        Task { @MainActor in
+                            guard self.installingAppPackages.contains(pkg) else { return }
+                            self.appDownloadProgress[pkg] = frac
+                            self.appInstallStatusText[pkg] = text
+                        }
+                    },
+                    onLog: { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                )
+                try Task.checkCancellation()
+                self.appDownloadProgress[pkg] = 0.98
+                self.appInstallStatusText[pkg] = isUpdate ? "正在覆盖更新..." : "正在安装到手机..."
+                let ok = await self.adbService.installAPK(serial: serial, apkURL: apkURL) { line in
+                    Task { @MainActor in self.appendLog(line) }
+                }
+                try? FileManager.default.removeItem(at: apkURL)
+                if ok {
+                    await self.refreshInstalledApps(forSerial: serial)
+                }
+                let verb = isUpdate ? "更新" : "安装"
+                self.showToast(ok ? "✅ 已为「\(targetName)」\(verb)「\(app.name)」" : "❌ \(verb)「\(app.name)」失败，请查看日志")
+            } catch is CancellationError {
+                // 用户主动取消，不弹报错
+            } catch {
+                self.appendLog("❌ 获取「\(app.name)」失败：\(error.localizedDescription)")
+                self.showToast(error.localizedDescription)
+            }
+        }
+        appDownloadTasks[pkg] = task
+    }
+
     func downloadAndInstallApp(_ app: AppSearchResult, to config: VMInstanceConfig, isUpdate: Bool = false) {
         guard let serial = runtimeStates[config.id]?.serial else {
             showToast("请先启动虚拟机「\(config.displayName)」")
             return
         }
-        guard !installingAppPackages.contains(app.packageName) else { return }
-        installingAppPackages.insert(app.packageName)
-        appInstallStatusText[app.packageName] = isUpdate ? "检查新版直链..." : "解析直链..."
+        downloadAndInstallApp(app, toSerial: serial, targetName: config.displayName, isUpdate: isUpdate)
+    }
 
+    // MARK: - 物理真机辅助操作（投屏、装包、无线调试、录屏）
+
+    func openCleanDisplayForPhysicalDevice(_ device: ConnectedAndroidDevice) {
+        guard device.isReady else {
+            showToast("请先在真机屏幕上点击「允许 USB 调试」")
+            return
+        }
+        guard DroidBoxPaths.hasCleanDisplayEngine else {
+            showToast("请先在「系统镜像中心」一键安装 scrcpy 显示引擎")
+            return
+        }
+        emulatorManager.launchCleanDisplayForPhysicalDevice(serial: device.serial, displayName: device.displayName) { line in
+            Task { @MainActor in self.appendLog(line) }
+        }
+    }
+
+    func installFiles(urls: [URL], toSerial serial: String, targetName: String) {
         Task {
-            defer {
-                self.installingAppPackages.remove(app.packageName)
-                self.appInstallStatusText.removeValue(forKey: app.packageName)
+            var installedAnyAPK = false
+            for url in urls {
+                if url.pathExtension.lowercased() == "apk" {
+                    let ok = await adbService.installAPK(serial: serial, apkURL: url) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    if ok { installedAnyAPK = true }
+                    showToast(ok ? "✅ 已安装 \(url.lastPathComponent) 到「\(targetName)」" : "❌ 安装失败：\(url.lastPathComponent)")
+                } else {
+                    let ok = await adbService.pushFile(serial: serial, fileURL: url) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                    showToast(ok ? "📤 已传送 \(url.lastPathComponent) 到「\(targetName)」下载目录" : "传输失败")
+                }
             }
-            do {
-                appInstallStatusText[app.packageName] = isUpdate ? "下载更新包..." : "下载 APK..."
-                let apkURL = try await appStoreService.downloadCleanAPK(for: app) { line in
-                    Task { @MainActor in self.appendLog(line) }
-                }
-                appInstallStatusText[app.packageName] = isUpdate ? "正在覆盖更新..." : "正在安装..."
-                let ok = await adbService.installAPK(serial: serial, apkURL: apkURL) { line in
-                    Task { @MainActor in self.appendLog(line) }
-                }
-                try? FileManager.default.removeItem(at: apkURL)
-                if ok {
-                    await refreshInstalledApps(for: config)
-                }
-                let verb = isUpdate ? "更新" : "安装"
-                showToast(ok ? "✅ 已为「\(config.displayName)」\(verb)「\(app.name)」" : "❌ \(verb)「\(app.name)」失败，请查看日志")
-            } catch {
-                appendLog("❌ 获取「\(app.name)」失败：\(error.localizedDescription)")
-                showToast(error.localizedDescription)
+            if installedAnyAPK {
+                await refreshInstalledApps(forSerial: serial)
             }
         }
+    }
+
+    func connectWirelessPhysicalDevice(address: String) {
+        Task {
+            let (ok, msg) = await adbService.connectWirelessDevice(address: address) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            if ok {
+                await syncRunningEmulatorsFromADB()
+                showToast("📶 无线真机已连接：\(address)")
+            } else {
+                showToast("❌ 无线连接失败：\(msg)")
+            }
+        }
+    }
+
+    func disconnectWirelessPhysicalDevice(serial: String) {
+        Task {
+            await adbService.disconnectWirelessDevice(address: serial) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+            agentAPIServer.touchEngine.resetDevice(serial)
+            if selectedPhysicalSerial == serial {
+                selectedPhysicalSerial = nil
+            }
+            await syncRunningEmulatorsFromADB()
+            showToast("🔌 已断开无线真机")
+        }
+    }
+
+    func toggleScreenRecordingForSerial(serial: String, displayName: String) {
+        if recordingSerials.contains(serial) {
+            recordingSerials.remove(serial)
+            Task {
+                if let url = await adbService.stopScreenRecording(serial: serial, displayName: displayName, onLog: { l in Task { @MainActor in self.appendLog(l) } }) {
+                    showToast("🎬 高清录屏已保存至桌面：\(url.lastPathComponent)")
+                }
+            }
+        } else {
+            if adbService.startScreenRecording(serial: serial, onLog: { l in Task { @MainActor in self.appendLog(l) } }) {
+                recordingSerials.insert(serial)
+                showToast("🔴 正在录制「\(displayName)」屏幕，再次点击即可保存至桌面")
+            }
+        }
+    }
+
+    func refreshConnectedDevicesNow() async {
+        await syncRunningEmulatorsFromADB()
     }
 
     // MARK: - v1.2 商业模拟器增强：一键精装美化（iPhone无抽屉桌面+防误触）、已装App管理、录屏、多开平铺与批量启停
@@ -764,7 +920,17 @@ final class AppStore: ObservableObject {
 
     func refreshInstalledApps(for config: VMInstanceConfig) async {
         guard let serial = runtimeStates[config.id]?.serial else { return }
-        installedAppsByInstance[config.id] = await adbService.listInstalledUserApps(serial: serial)
+        let list = await adbService.listInstalledUserApps(serial: serial)
+        installedAppsByInstance[config.id] = list
+        installedAppsBySerial[serial] = list
+    }
+
+    func refreshInstalledApps(forSerial serial: String) async {
+        let list = await adbService.listInstalledUserApps(serial: serial)
+        installedAppsBySerial[serial] = list
+        if let vm = instances.first(where: { runtimeStates[$0.id]?.serial == serial }) {
+            installedAppsByInstance[vm.id] = list
+        }
     }
 
     func toggleScreenRecording(for config: VMInstanceConfig) {
@@ -966,10 +1132,31 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// 自动发现并无缝接管已经在运行的虚拟机（哪怕重启 DroidBox 也不会丢失连接）
+    /// 自动发现并无缝接管已连接的物理真机（USB / 无线调试）与运行中的本机虚拟机
     private func syncRunningEmulatorsFromADB() async {
         guard toolchainStatus.hasPlatformTools else { return }
-        let online = await adbService.listOnlineEmulators()
+        let allConnected = await adbService.listConnectedDevices()
+
+        // 1. 同步物理真机列表（USB + 无线）
+        let prevPhysSerials = Set(physicalDevices.filter { $0.isReady }.map(\.serial))
+        let currentPhys = allConnected.filter { $0.isPhysical }
+        physicalDevices = currentPhys
+
+        // 清理已拔出真机的选中态与 uinput 会话
+        let currentPhysSet = Set(currentPhys.map(\.serial))
+        if let sel = selectedPhysicalSerial, !currentPhysSet.contains(sel) {
+            selectedPhysicalSerial = nil
+        }
+        for gone in prevPhysSerials.subtracting(currentPhysSet) {
+            agentAPIServer.touchEngine.resetDevice(gone)
+        }
+        for dev in currentPhys where dev.isReady && !prevPhysSerials.contains(dev.serial) {
+            appendLog("📱 检测到已连接物理真机：\(dev.displayName) (\(dev.serial) · \(dev.kind.label))")
+            Task { await self.refreshInstalledApps(forSerial: dev.serial) }
+        }
+
+        // 2. 同步本机运行中的虚拟机
+        let online = Set(allConnected.filter { !$0.isPhysical && $0.isReady }.map(\.serial))
         var onlineByAvd: [String: (Int, String)] = [:]
         for serial in online {
             if let port = Int(serial.replacingOccurrences(of: "emulator-", with: "")),
@@ -984,6 +1171,9 @@ final class AppStore: ObservableObject {
                     Task { await self.refreshInstalledApps(for: inst) }
                 }
             } else if case .running = (runtimeStates[inst.id] ?? .stopped) {
+                if let oldSerial = runtimeStates[inst.id]?.serial {
+                    agentAPIServer.touchEngine.resetDevice(oldSerial)
+                }
                 runtimeStates[inst.id] = .stopped
             }
         }

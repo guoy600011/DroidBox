@@ -431,25 +431,66 @@ final class EmulatorManager {
         onLog("🚀 启动「\(config.displayName)」(端口 emulator-\(port), \(config.cpuCores)核/\(config.ramMB)MB, \(config.customWidth)x\(config.customHeight))")
     }
 
-    /// 打开纯净无侧边工具栏的手机显示窗口（基于内置 scrcpy + SDL3 硬件解码）
+    /// 打开纯净无侧边工具栏的手机显示窗口（基于内置 scrcpy + SDL3 硬件解码，支持虚拟机与直连真机，自动复用重启前已存在的窗口不重复弹窗）
     func launchCleanDisplay(
         for config: VMInstanceConfig,
         serial: String,
         onLog: @escaping @Sendable (String) -> Void,
         onClose: (@Sendable () -> Void)? = nil
     ) {
+        launchCleanDisplayInternal(
+            key: config.id,
+            serial: serial,
+            windowTitle: "\(config.displayName) - DroidBox",
+            displayName: config.displayName,
+            onLog: onLog,
+            onClose: onClose
+        )
+    }
+
+    /// 打开物理真机的纯净投屏窗口（同样封装在签名 DroidBoxDisplay.app 内）
+    func launchCleanDisplayForPhysicalDevice(
+        serial: String,
+        displayName: String,
+        onLog: @escaping @Sendable (String) -> Void
+    ) {
+        launchCleanDisplayInternal(
+            key: "phys_\(serial)",
+            serial: serial,
+            windowTitle: "\(displayName) (真机) - DroidBox",
+            displayName: displayName,
+            onLog: onLog,
+            onClose: nil
+        )
+    }
+
+    private func launchCleanDisplayInternal(
+        key: String,
+        serial: String,
+        windowTitle: String,
+        displayName: String,
+        onLog: @escaping @Sendable (String) -> Void,
+        onClose: (@Sendable () -> Void)?
+    ) {
         guard DroidBoxPaths.hasCleanDisplayEngine else { return }
 
-        // 若该实例已有显示窗口运行，直接将其激活置顶到最前台，避免被浏览器或控制台遮挡
+        // 1. 先检查当前进程表记录
         let existingPID: pid_t? = lock.withLock {
-            if let existing = displayProcesses[config.id], existing.isRunning {
+            if let existing = displayProcesses[key], existing.isRunning {
                 return existing.processIdentifier
             }
             return nil
         }
         if let pid = existingPID {
             activateProcessWindow(pid: pid)
-            onLog("🪟 已将手机窗口置顶显示：\(config.displayName)")
+            onLog("🪟 已将手机窗口置顶显示：\(displayName)")
+            return
+        }
+
+        // 2. 重启 DroidBox 重新接管正在运行的虚拟机后，内存表为空：扫描屏幕/窗口列表复用已打开的投屏窗，避免弹第二个重复窗口！
+        if let adoptedPID = findExistingDisplayWindowPID(matchingTitle: windowTitle) {
+            activateProcessWindow(pid: adoptedPID)
+            onLog("🪟 已复用并置顶已打开的手机窗口：\(displayName)")
             return
         }
 
@@ -464,7 +505,7 @@ final class EmulatorManager {
         proc.executableURL = displayExecURL
         proc.arguments = [
             "-s", serial,
-            "--window-title", "\(config.displayName) - DroidBox",
+            "--window-title", windowTitle,
             "--window-height", "1640",
             "--max-fps", "60",
             "--stay-awake",
@@ -494,14 +535,14 @@ final class EmulatorManager {
         proc.terminationHandler = { [weak self] _ in
             errPipe.fileHandleForReading.readabilityHandler = nil
             self?.lock.withLock {
-                _ = self?.displayProcesses.removeValue(forKey: config.id)
+                _ = self?.displayProcesses.removeValue(forKey: key)
             }
             onClose?()
         }
 
         do {
             try proc.run()
-            lock.withLock { displayProcesses[config.id] = proc }
+            lock.withLock { displayProcesses[key] = proc }
             let pid = proc.processIdentifier
             // SDL 窗口初始化约需 0.6~1.5s，延迟置顶两次确保手机画面一定浮现到浏览器/控制台最前方
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -510,10 +551,41 @@ final class EmulatorManager {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 self?.activateProcessWindow(pid: pid)
             }
-            onLog("🖥 已打开并置顶纯净无侧栏手机窗口：\(config.displayName)")
+            onLog("🖥 已打开并置顶纯净无侧栏手机窗口：\(displayName)")
         } catch {
             onLog("⚠️ 打开纯净显示窗口失败：\(error.localizedDescription)")
         }
+    }
+
+    /// 扫描当前系统中已存在的 DroidBox Phone / scrcpy 窗口 PID（防止 DroidBox 重启接管后重复启动第二个窗口）
+    private func findExistingDisplayWindowPID(matchingTitle title: String) -> pid_t? {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var fallbackPID: pid_t?
+        var displayCount = 0
+        for info in list {
+            guard let owner = info[kCGWindowOwnerName as String] as? String,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0 else { continue }
+            let ownerLow = owner.lowercased()
+            let isDisplayApp = ownerLow.contains("droidbox phone") || ownerLow.contains("droidboxdisplay") || ownerLow.contains("scrcpy")
+            guard isDisplayApp else { continue }
+
+            let winTitle = (info[kCGWindowName as String] as? String) ?? ""
+            if winTitle == title || (!title.isEmpty && winTitle.contains(title)) {
+                return pid
+            }
+            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               rect.width >= 200 && rect.height >= 200 {
+                displayCount += 1
+                fallbackPID = pid
+            }
+        }
+        // 当仅存在一台投屏窗且未读到标题（部分 macOS 未授屏录权限时 kCGWindowName 为空）时直接复用
+        return (displayCount == 1) ? fallbackPID : nil
     }
 
     /// 将正在运行的原生模拟器窗口或 scrcpy 窗口置顶显示
