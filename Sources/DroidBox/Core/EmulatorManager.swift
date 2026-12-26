@@ -474,6 +474,9 @@ final class EmulatorManager {
         var env = DroidBoxPaths.baseEnvironment()
         env["ADB"] = DroidBoxPaths.adbPath.path
         env["SCRCPY_SERVER_PATH"] = displayServerPath
+        // 允许点击未聚焦的手机窗口第一下直接穿透触发触摸，兼容用户切换窗口与外部自动化工具
+        env["SDL_MOUSE_FOCUS_CLICKTHROUGH"] = "1"
+        env["SDL_MAC_MOUSE_FOCUS_CLICKTHROUGH"] = "1"
         proc.environment = env
 
         let errPipe = Pipe()
