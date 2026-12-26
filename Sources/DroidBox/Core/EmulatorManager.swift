@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// 管理所有虚拟机实例的创建、多开端口分配、硬件调优、克隆、删除与启停
 final class EmulatorManager {
@@ -439,14 +440,18 @@ final class EmulatorManager {
     ) {
         guard DroidBoxPaths.hasCleanDisplayEngine else { return }
 
-        // 若该实例已有显示窗口运行，先避免重复弹出
-        let alreadyRunning = lock.withLock { () -> Bool in
+        // 若该实例已有显示窗口运行，直接将其激活置顶到最前台，避免被浏览器或控制台遮挡
+        let existingPID: pid_t? = lock.withLock {
             if let existing = displayProcesses[config.id], existing.isRunning {
-                return true
+                return existing.processIdentifier
             }
-            return false
+            return nil
         }
-        if alreadyRunning { return }
+        if let pid = existingPID {
+            activateProcessWindow(pid: pid)
+            onLog("🪟 已将手机窗口置顶显示：\(config.displayName)")
+            return
+        }
 
         let proc = Process()
         proc.executableURL = DroidBoxPaths.scrcpyBinaryPath
@@ -487,9 +492,44 @@ final class EmulatorManager {
         do {
             try proc.run()
             lock.withLock { displayProcesses[config.id] = proc }
-            onLog("🖥 已打开纯净无侧栏手机窗口：\(config.displayName)")
+            let pid = proc.processIdentifier
+            // SDL 窗口初始化约需 0.6~1.5s，延迟置顶两次确保手机画面一定浮现到浏览器/控制台最前方
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.activateProcessWindow(pid: pid)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                self?.activateProcessWindow(pid: pid)
+            }
+            onLog("🖥 已打开并置顶纯净无侧栏手机窗口：\(config.displayName)")
         } catch {
             onLog("⚠️ 打开纯净显示窗口失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 将正在运行的原生模拟器窗口或 scrcpy 窗口置顶显示
+    func bringDisplayToFront(id: String) -> Bool {
+        let pid: pid_t? = lock.withLock {
+            if let disp = displayProcesses[id], disp.isRunning {
+                return disp.processIdentifier
+            }
+            if let emu = runningProcesses[id], emu.isRunning {
+                return emu.processIdentifier
+            }
+            return nil
+        }
+        if let pid {
+            activateProcessWindow(pid: pid)
+            return true
+        }
+        return false
+    }
+
+    private func activateProcessWindow(pid: pid_t) {
+        DispatchQueue.main.async {
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                NSApp.yieldActivation(to: app)
+                app.activate()
+            }
         }
     }
 

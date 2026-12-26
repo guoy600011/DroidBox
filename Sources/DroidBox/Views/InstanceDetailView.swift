@@ -145,7 +145,24 @@ struct InstanceDetailView: View {
             Divider()
 
             HStack(spacing: 10) {
-                if !state.isRunning {
+                if state == .starting {
+                    ProgressView()
+                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("正在启动 Android 系统，就绪后自动弹出并置顶手机画面…")
+                            .font(.subheadline.bold())
+                        Text("快速启动约 5–15 秒，首次开机或启用 Magisk 冷启动约 25–55 秒，请稍候")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        store.stopInstance(config)
+                    } label: {
+                        Label("取消启动", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                } else if !state.isRunning {
                     Button {
                         store.startInstance(config, sandboxMode: false, coldBoot: false)
                     } label: {
@@ -183,15 +200,13 @@ struct InstanceDetailView: View {
                     .tint(.red)
                     .controlSize(.large)
 
-                    if DroidBoxPaths.hasCleanDisplayEngine {
-                        Button {
-                            store.openCleanDisplay(for: config)
-                        } label: {
-                            Label("显示手机画面", systemImage: "iphone")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
+                    Button {
+                        store.openCleanDisplay(for: config)
+                    } label: {
+                        Label("置顶显示手机画面", systemImage: "iphone")
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
 
                     Button {
                         store.toggleKeymap(for: config)

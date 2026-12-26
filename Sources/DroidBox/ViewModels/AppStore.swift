@@ -441,16 +441,28 @@ final class AppStore: ObservableObject {
                     }
                 )
 
-                runtimeStates[config.id] = .running(consolePort: port, serial: serial, sandboxMode: sandboxMode)
+                // 保持 .starting 状态直到系统真正完成开机，避免无侧栏模式下长达数十秒黑箱却提前误报「运行中」
+                showToast("🚀 正在启动「\(config.displayName)」，开机完成后将自动弹出并置顶手机画面...")
 
-                // 等待系统完全开机后，弹出纯净无侧栏手机画面并自动执行国内优化与沙箱断网策略
                 let booted = await adbService.waitForBoot(serial: serial, timeoutSeconds: 120)
-                guard booted, runtimeStates[config.id]?.isRunning == true else { return }
+                // 若等待期间进程已退出或用户取消了启动，则中止后续流程
+                guard runtimeStates[config.id] == .starting else { return }
 
-                appendLog("🎉 「\(config.displayName)」系统已就绪 (\(serial))")
-                emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
-                    Task { @MainActor in self.appendLog(line) }
+                runtimeStates[config.id] = .running(consolePort: port, serial: serial, sandboxMode: sandboxMode)
+                if booted {
+                    appendLog("🎉 「\(config.displayName)」系统已就绪 (\(serial))")
+                } else {
+                    appendLog("⚠️ 等待系统开机超时，仍尝试打开显示窗口 (\(serial))")
                 }
+
+                if DroidBoxPaths.hasCleanDisplayEngine {
+                    emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
+                        Task { @MainActor in self.appendLog(line) }
+                    }
+                } else {
+                    _ = emulatorManager.bringDisplayToFront(id: config.id)
+                }
+                showToast("📱 「\(config.displayName)」已就绪，手机窗口已置顶显示")
                 if config.enableChinaLocalization {
                     _ = await adbService.applyChinaLocalization(serial: serial, carrier: config.carrierPreset) { line in
                         Task { @MainActor in self.appendLog(line) }
@@ -476,13 +488,17 @@ final class AppStore: ObservableObject {
 
     func openCleanDisplay(for config: VMInstanceConfig) {
         guard let serial = runtimeStates[config.id]?.serial else { return }
-        emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
-            Task { @MainActor in self.appendLog(line) }
+        if DroidBoxPaths.hasCleanDisplayEngine {
+            emulatorManager.launchCleanDisplay(for: config, serial: serial) { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+        } else {
+            _ = emulatorManager.bringDisplayToFront(id: config.id)
         }
     }
 
     func stopInstance(_ config: VMInstanceConfig) {
-        guard let state = runtimeStates[config.id], state.isRunning else { return }
+        guard let state = runtimeStates[config.id], (state.isRunning || state == .starting) else { return }
         let serial = state.serial
         runtimeStates[config.id] = .stopping
         if keymapTargetInstanceId == config.id {
