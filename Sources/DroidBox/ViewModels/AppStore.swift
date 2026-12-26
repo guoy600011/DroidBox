@@ -252,6 +252,34 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 供自动更新重启前调用：自动还原代理、执行 sync 落盘、并强制关闭全部运行中虚拟机与服务
+    func shutdownAllForSelfUpdate() async {
+        agentAPIServer.stop()
+        trafficInspector.terminateProxySynchronously()
+        stopKeymap()
+
+        let runningSerials = Array(Set(
+            runtimeStates.values.compactMap { $0.serial } +
+            (trafficInspector.activeSerial.map { [$0] } ?? [])
+        ))
+        let adb = DroidBoxPaths.adbPath.path
+        if FileManager.default.isExecutableFile(atPath: adb) {
+            for serial in runningSerials {
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "settings put global http_proxy :0; settings delete global http_proxy"])
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "reverse", "--remove-all"])
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "sync; sync"])
+                _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "emu", "kill"])
+            }
+        }
+        if !runningSerials.isEmpty {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+        }
+        emulatorManager.stopAllInstances()
+        for id in Array(runtimeStates.keys) {
+            runtimeStates[id] = .stopped
+        }
+    }
+
     func installScrcpy() {
         guard !isInstallingScrcpy else { return }
         isInstallingScrcpy = true

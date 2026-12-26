@@ -128,7 +128,7 @@ struct UpdateSheet: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundColor(.orange)
-                                Text("当前有 \(runningVMCount) 台虚拟机正在运行，一键更新重启前请先关闭虚拟机。")
+                                Text("当前有 \(runningVMCount) 台虚拟机正在运行；点击更新将在新包校验通过后自动落盘并关闭虚拟机，再重启到新版本。")
                                     .font(.caption)
                                     .foregroundColor(.orange)
                             }
@@ -177,18 +177,19 @@ struct UpdateSheet: View {
                     .buttonStyle(.bordered)
 
                     if release.zipAsset != nil {
-                        Button("一键下载并更新重启") {
+                        Button(runningVMCount > 0 ? "关闭虚拟机并一键更新" : "一键下载并更新重启") {
                             Task {
                                 await updater.downloadAndInstallUpdate(
                                     release,
-                                    runningVMCount: runningVMCount
+                                    beforeRestartCleanup: {
+                                        await store.shutdownAllForSelfUpdate()
+                                    }
                                 ) { line in
                                     Task { @MainActor in store.appendLog(line) }
                                 }
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(runningVMCount > 0)
                     }
                 } else if case .downloading = updater.state {
                     Spacer()

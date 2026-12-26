@@ -57,9 +57,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.1</string>
+    <string>1.4.2</string>
     <key>CFBundleVersion</key>
-    <string>141</string>
+    <string>142</string>
     <key>DroidBoxGitHubRepo</key>
     <string>https://github.com/guoy600011/DroidBox</string>
     <key>LSMinimumSystemVersion</key>

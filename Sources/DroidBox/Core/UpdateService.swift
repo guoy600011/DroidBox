@@ -124,17 +124,12 @@ final class UpdateService: ObservableObject {
         showUpdateSheet = false
     }
 
-    /// 一键下载最新 Release .zip → 校验 SHA256 → 解压 → 原子替换 .app 并自动重启
+    /// 一键下载最新 Release .zip → 校验 SHA256 → 解压 → 自动安全关闭运行中虚拟机 → 原子替换 .app 并自动重启
     func downloadAndInstallUpdate(
         _ release: AppReleaseInfo,
-        runningVMCount: Int,
+        beforeRestartCleanup: (@MainActor () async -> Void)? = nil,
         onLog: @escaping @Sendable (String) -> Void
     ) async {
-        if runningVMCount > 0 {
-            state = .failed("当前仍有 \(runningVMCount) 台虚拟机正在运行，请先关闭虚拟机后再执行一键更新，避免数据丢失。")
-            return
-        }
-
         guard let zipAsset = release.zipAsset else {
             NSWorkspace.shared.open(release.htmlURL)
             return
@@ -157,7 +152,7 @@ final class UpdateService: ObservableObject {
             try await downloadFileWithProgress(from: zipAsset.downloadURL, to: zipFile, expectedBytes: zipAsset.sizeBytes)
 
             // 1. SHA256 完整性校验（若 Release 提供 .sha256 文件或正文内含对应 SHA256）
-            state = .downloading(progress: 0.82, stage: "正在校验安装包完整性 (SHA256)...")
+            state = .downloading(progress: 0.80, stage: "正在校验安装包完整性 (SHA256)...")
             var expectedSHA = release.inlineSHA256
             if expectedSHA == nil, let shaAsset = release.sha256Asset {
                 if let (shaData, _) = try? await URLSession.shared.data(from: shaAsset.downloadURL),
@@ -177,7 +172,7 @@ final class UpdateService: ObservableObject {
             }
 
             // 2. 使用 macOS 原生 ditto 解压并定位 .app
-            state = .downloading(progress: 0.90, stage: "正在解压新版本应用包...")
+            state = .downloading(progress: 0.88, stage: "正在解压新版本应用包...")
             let extractDir = updateRoot.appendingPathComponent("extracted", isDirectory: true)
             try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
             let unzipRes = await ShellRunner.run(
@@ -196,9 +191,13 @@ final class UpdateService: ObservableObject {
                 ])
             }
 
-            // 3. 启动独立脱离式原子替换脚本，并强制退出当前进程以完成重启升级
-            // 注意：macOS 上窗口挂着 SwiftUI 模态 .sheet 时调用 NSApp.terminate(nil) 会被 AppKit 静默拦截，
-            // 前面已校验 runningVMCount == 0，直接关闭 sheet 后 exit(0) 可确保立即让出进程完成热替换重启
+            // 3. 新包已校验解压就绪，自动安全落盘并关闭正在运行的虚拟机、代理与接口服务
+            if let beforeRestartCleanup {
+                state = .downloading(progress: 0.94, stage: "正在安全落盘并关闭运行中的虚拟机...")
+                await beforeRestartCleanup()
+            }
+
+            // 4. 启动独立脱离式原子替换脚本，并强制退出当前进程以完成重启升级
             state = .downloading(progress: 0.98, stage: "正在替换并重启到 v\(release.version)...")
             onLog("🚀 准备原子替换 \(targetAppURL.path) 并重启到 v\(release.version)...")
             try launchDetachedReplaceAndRestartScript(
