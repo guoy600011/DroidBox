@@ -194,7 +194,7 @@ final class ADBService {
         echo "EXPOSED_CNT=$(getprop | grep -icE 'qemu|goldfish|ranchu|emu64|sdk_phone|test-keys|userdebug|EMULATOR|virtual_device' || true)"
         echo "GLES=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 'GLES:' | tr -d '\\r')"
         echo "GOLDFISH_SENSOR=$(dumpsys sensorservice 2>/dev/null | grep -ic 'goldfish' || true)"
-        echo "ROOT_TRACE=$( (pgrep -f 'magiskd|ksud|vectord|lspd' >/dev/null 2>&1 || [ -x /debug_ramdisk/magisk ] || [ -e /debug_ramdisk/su ] || [ -e /sbin/su ] || [ -e /system/bin/su ] || [ -d /data/adb/modules ]) && echo YES || echo NO )"
+        echo "ROOT_TRACE=$( (pgrep -x magiskd >/dev/null 2>&1 || pgrep -x ksud >/dev/null 2>&1 || pgrep -x vectord >/dev/null 2>&1 || pgrep -x lspd >/dev/null 2>&1 || [ -x /debug_ramdisk/magisk ] || [ -e /debug_ramdisk/su ] || [ -e /sbin/su ] || [ -e /system/bin/su ] || [ -d /data/adb/modules ]) && echo YES || echo NO )"
         echo "ACCESSIBILITY=$(settings get secure enabled_accessibility_services 2>/dev/null)"
         echo "BATT_TEMP=$(dumpsys battery 2>/dev/null | awk '/temperature:/{print $2; exit}')"
         """
