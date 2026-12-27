@@ -326,26 +326,26 @@ final class ADBService {
             ))
         }
 
-        // 5. Root / 无障碍痕迹
+        // 5. Root / LSPosed / 无障碍痕迹（小红书等 App 强检风险插件，纯净无插件状态优先加分）
         let hasRoot = (kv["ROOT_TRACE"] == "YES")
         let acc = kv["ACCESSIBILITY"] ?? ""
         let hasAcc = !acc.isEmpty && acc != "null"
         if !hasRoot && !hasAcc {
             items.append(RiskAuditItem(
                 key: "root_acc",
-                title: "Root 与无障碍痕迹",
+                title: "Root / Xposed 插件与无障碍痕迹",
                 status: "pass",
-                value: "无 Root 守护进程，无障碍关闭",
-                advice: "纯净无注入环境"
+                value: "干净标准环境（无 Magisk / 无 LSPosed / 无障碍关闭）",
+                advice: "不触发 App 的“风险插件 / 设备环境异常”拦截"
             ))
         } else {
-            score -= hasRoot ? 8 : 6
+            score -= hasRoot ? 12 : 6
             items.append(RiskAuditItem(
                 key: "root_acc",
-                title: "Root 与无障碍痕迹",
+                title: "Root / Xposed 插件与无障碍痕迹",
                 status: "warn",
-                value: "\(hasRoot ? "已启用 Magisk（用于属性抹痕，建议配合 DenyList）" : "无 Root") · \(hasAcc ? "已启无障碍" : "无障碍关闭")",
-                advice: "已保持无障碍关闭；若遇特定 App 报 Root，可在 Magisk DenyList 勾选隐藏"
+                value: "\(hasRoot ? "检测到 Magisk/Root 守护进程" : "无 Root") · \(hasAcc ? "已启无障碍" : "无障碍关闭")",
+                advice: "部分社交/内容 App 会直接拦截 Magisk/LSPosed 插件，建议关闭插件使用纯净标准环境"
             ))
         }
 
@@ -375,15 +375,20 @@ final class ADBService {
         if isPhysical && score >= 85 {
             grade = "A · 物理真机低风险"
             summary = "物理真机硬件 + 内核级拟人触控已就绪，配合视觉读屏可满足高风控场景。"
+        } else if !isPhysical && !hasRoot && !hasAcc && touchProbe.hasKernelUInput {
+            // 纯净无插件标准模式：未装 Magisk/LSPosed，天然免疫“风险插件”类弹窗，且具备免 Root 内核级 uinput 拟人触控与传感器微抖
+            score = max(score, hasLiveTelemetry || battTemp != 250 ? 68 : 60)
+            grade = "B · 纯净无插件标准环境"
+            summary = "零 Magisk / 零 LSPosed / 零无障碍插件，已避免风险插件类拦截；同时启用了免 Root 内核级 uinput 拟人触控与手持传感器微抖。"
         } else if !isPhysical && propsClean && score >= 65 {
-            grade = "B+ · 虚拟机已深度加固"
-            summary = "已抹除 100+ 项模拟器系统属性、伪装量产指纹、开启手持传感器微抖与无 INJECTED 内核拟人触控。适合日常浏览、查询与内容获取（极严硬件 TEE 场景仍可能触发滑块）。"
+            grade = "B+ · 虚拟机属性已加固（含 Magisk）"
+            summary = "已抹除 100+ 项模拟器系统属性、开启传感器微抖与内核拟人触控（注意：部分强检插件的 App 可能提示卸载 Magisk/LSPosed）。"
         } else if score >= 50 {
             grade = "B · 基础加固"
-            summary = "部分属性或遥测尚未加固，建议执行一键深度反检测抹痕。"
+            summary = "部分遥测或属性尚未优化，建议开启传感器微抖与拟人触控。"
         } else {
-            grade = "C · 未加固虚拟机"
-            summary = "当前暴露大量 QEMU/ranchu/test-keys 原始测试属性，建议立即点击「深度反检测抹痕」。"
+            grade = "C · 未优化虚拟机"
+            summary = "检测到未清理的测试特征或插件痕迹，建议按目标 App 策略切换纯净无插件模式或执行加固。"
         }
 
         return DeviceRiskAuditReport(
@@ -402,17 +407,42 @@ final class ADBService {
     private var telemetryActiveSerials: Set<String> = []
     private let telemetryActiveSerialsLock = NSLock()
 
-    /// 一键执行虚拟机深度反检测抹痕（实时生效 + 持久化到 Magisk 模块，开机自动执行；无 Magisk 时自动施加传感器微抖与自然电池）
-    /// 安全原则：绝不改写 ro.hardware.egl / gralloc / vulkan / power / gltransport 等底层图形 HAL 加载属性，确保 0 黑屏、0 崩溃。
+    /// 一键执行虚拟机环境加固：
+    /// - 纯净无插件模式（未启用 Magisk 时）：**绝不触发 `adb root`/`adb unroot`（避免重启 adbd 导致投屏断连）**，
+    ///   仅以 100% 无侵入的非 Root 方式施加拟真电池遥测与宿主端持续手持传感器微抖；
+    /// - Magisk 模式（显式允许且检测到 resetprop 时）：额外抹除 100+ 项 QEMU/ranchu 属性并持久化到 Magisk 模块。
     func applyVMStealthHardening(
         serial: String,
         instanceId: String,
         manufacturer: String = "Xiaomi",
         model: String = "24129PN74C",
         carrier: CarrierPreset = .chinaUnicom,
+        allowMagiskResetprop: Bool = false,
         onLog: @escaping @Sendable (String) -> Void
     ) async -> (appliedProps: Bool, remainingExposed: Int) {
-        onLog("🛡 开始执行虚拟机深度反检测抹痕（伪装量产指纹 + 清理 QEMU/ranchu 属性 + 拟真传感器微抖）...")
+        // 先以纯非 Root 方式激活电池拟真与宿主端手持传感器微抖（零侵入、不重启 adbd、不断开 scrcpy 投屏！）
+        _ = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "dumpsys battery set status 3 >/dev/null 2>&1 || true; dumpsys battery set temp 314 >/dev/null 2>&1 || true"])
+        telemetryActiveSerialsLock.withLock { _ = telemetryActiveSerials.insert(serial) }
+        await injectHumanSensorMicroJitter(serial: serial)
+
+        // 若实例处于纯净无插件模式（未启用 Magisk），直接完成，绝不触碰 adb root 或 Magisk
+        guard allowMagiskResetprop else {
+            onLog("✅ 纯净无插件模式环境优化完成：已激活手持传感器微抖与自然电池遥测（保持零 Magisk / 零 LSPosed，不重启 adbd）")
+            return (false, 0)
+        }
+
+        // 先在不重启 adbd 的前提下探测是否真有 Magisk/resetprop 可用
+        let probeRP = await ShellRunner.run(
+            executable: adb,
+            arguments: ["-s", serial, "shell", "(su -c '[ -x /debug_ramdisk/resetprop ] || [ -x /sbin/resetprop ]' 2>/dev/null || /debug_ramdisk/su -c '[ -x /debug_ramdisk/resetprop ]' 2>/dev/null) && echo HAS_SU_RP || ( [ -x /debug_ramdisk/resetprop ] && echo HAS_RP || echo NO_RP )"]
+        )
+        let probeOut = probeRP.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard probeOut.contains("HAS_SU_RP") || probeOut.contains("HAS_RP") else {
+            onLog("✅ 已激活手持传感器微抖与自然电池遥测（当前未检测到 Magisk，保持纯净标准安卓环境）")
+            return (false, 0)
+        }
+
+        onLog("🛡 检测到已启用 Magisk，正在执行深度属性抹痕（伪装量产指纹 + 清理 QEMU/ranchu 属性）...")
 
         let cleanMfr = manufacturer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Xiaomi" : manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "24129PN74C" : model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -430,14 +460,12 @@ final class ADBService {
         let carrierNum = carrier.numericCode
         let carrierISO = carrier.isoCountry
 
-        // 先尝试通过已有 root 或 su 执行；若未提权则临时 `adb root`，执行完自动 `adb unroot` 还原非 root adbd
         let preUID = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "id -u"])
         var temporarilyRooted = false
         var useSuWrapper = false
 
         if preUID.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
-            let suTest = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "shell", "su -c 'id -u' 2>/dev/null || /debug_ramdisk/su -c 'id -u' 2>/dev/null"])
-            if suTest.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "0" {
+            if probeOut.contains("HAS_SU_RP") {
                 useSuWrapper = true
             } else {
                 let rootRes = await ShellRunner.run(executable: adb, arguments: ["-s", serial, "root"])

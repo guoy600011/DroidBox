@@ -186,7 +186,7 @@ struct VMInstanceConfig: Codable, Identifiable, Equatable {
         customHeight: Int,
         customDPI: Int,
         enableWritableSystem: Bool,
-        enableMagiskRoot: Bool = true,
+        enableMagiskRoot: Bool = false,
         enableVulkan: Bool,
         enableChinaLocalization: Bool,
         enforcePhoneIdentity: Bool,
@@ -242,7 +242,7 @@ struct VMInstanceConfig: Codable, Identifiable, Equatable {
         customHeight = try c.decode(Int.self, forKey: .customHeight)
         customDPI = try c.decode(Int.self, forKey: .customDPI)
         enableWritableSystem = try c.decode(Bool.self, forKey: .enableWritableSystem)
-        enableMagiskRoot = try c.decodeIfPresent(Bool.self, forKey: .enableMagiskRoot) ?? true
+        enableMagiskRoot = try c.decodeIfPresent(Bool.self, forKey: .enableMagiskRoot) ?? false
         enableVulkan = try c.decode(Bool.self, forKey: .enableVulkan)
         enableChinaLocalization = try c.decode(Bool.self, forKey: .enableChinaLocalization)
         enforcePhoneIdentity = try c.decode(Bool.self, forKey: .enforcePhoneIdentity)

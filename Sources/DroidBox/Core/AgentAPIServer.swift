@@ -122,6 +122,9 @@ final class AgentAPIServer: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var port: Int = 18900
     @Published var allowLAN: Bool = false
+    @Published var autoStartOnLaunch: Bool = false {
+        didSet { UserDefaults.standard.set(autoStartOnLaunch, forKey: autoStartDefaultsKey) }
+    }
     @Published var humanizedInput: Bool = true {
         didSet { UserDefaults.standard.set(humanizedInput, forKey: humanizedDefaultsKey) }
     }
@@ -139,6 +142,7 @@ final class AgentAPIServer: ObservableObject {
     private let tokenFileURL = DroidBoxPaths.appSupportRoot.appendingPathComponent("agent_api_token")
     private let portDefaultsKey = "droidbox.agentapi.port"
     private let lanDefaultsKey = "droidbox.agentapi.allowLAN"
+    private let autoStartDefaultsKey = "droidbox.agentapi.autoStartOnLaunch"
     private let humanizedDefaultsKey = "droidbox.agentapi.humanizedInput"
     private let preferPhysicalDefaultsKey = "droidbox.agentapi.preferPhysicalDevice"
 
@@ -150,6 +154,7 @@ final class AgentAPIServer: ObservableObject {
             self.port = savedPort
         }
         self.allowLAN = UserDefaults.standard.bool(forKey: lanDefaultsKey)
+        self.autoStartOnLaunch = UserDefaults.standard.bool(forKey: autoStartDefaultsKey)
         if UserDefaults.standard.object(forKey: humanizedDefaultsKey) != nil {
             self.humanizedInput = UserDefaults.standard.bool(forKey: humanizedDefaultsKey)
         }
@@ -403,7 +408,7 @@ final class AgentAPIServer: ObservableObject {
 
         // 1. 公开健康检查（不返回设备敏感信息）
         if req.method == "GET" && req.path == "/health" {
-            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.0"
+            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
             return makeJSONResponse(status: 200, payload: [
                 "ok": true,
                 "service": "DroidBox Agent API",

@@ -110,6 +110,12 @@ final class AppStore: ObservableObject {
         loadKeymapProfiles()
         setupKeymapOverlayBinding()
         startPolling()
+        // 若用户显式勾选了「随 DroidBox 启动自动开启」，则自动恢复 AI 操控接口（新安装默认关闭）
+        if agentAPIServer.autoStartOnLaunch {
+            agentAPIServer.start { line in
+                Task { @MainActor in self.appendLog(line) }
+            }
+        }
         updateService.checkForUpdatesInBackground { line in
             Task { @MainActor in self.appendLog(line) }
         }
@@ -528,13 +534,14 @@ final class AppStore: ObservableObject {
                         Task { @MainActor in self.appendLog(line) }
                     }
                 }
-                // 开机自动执行虚拟机深度反检测抹痕（抹除 QEMU/ranchu/test-keys + 激活手持传感器微抖与自然电池）
+                // 开机自动执行虚拟机环境优化（纯净无插件模式仅激活传感器微抖与电池拟真，绝不触发 adb root 断开投屏；启用 Magisk 时同步抹除属性）
                 _ = await adbService.applyVMStealthHardening(
                     serial: serial,
                     instanceId: config.id,
                     manufacturer: config.deviceManufacturer,
                     model: config.deviceModel,
-                    carrier: config.carrierPreset
+                    carrier: config.carrierPreset,
+                    allowMagiskResetprop: config.enableMagiskRoot
                 ) { line in
                     Task { @MainActor in self.appendLog(line) }
                 }
@@ -617,14 +624,15 @@ final class AppStore: ObservableObject {
                 instanceId: config.id,
                 manufacturer: config.deviceManufacturer,
                 model: config.deviceModel,
-                carrier: config.carrierPreset
+                carrier: config.carrierPreset,
+                allowMagiskResetprop: config.enableMagiskRoot
             ) { line in
                 Task { @MainActor in self.appendLog(line) }
             }
             if res.appliedProps {
                 showToast("🛡 深度抹痕完成：已清理百余项模拟器属性并激活手持传感器微抖！")
             } else {
-                showToast("🛡 已激活手持传感器微抖与电池拟真（启用 Magisk 后可同步抹除底层系统属性）")
+                showToast("🛡 已激活纯净无插件模式：手持传感器微抖 + 电池拟真已生效")
             }
         }
     }

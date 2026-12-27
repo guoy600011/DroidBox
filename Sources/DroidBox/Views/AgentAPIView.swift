@@ -121,7 +121,7 @@ struct AgentAPIView: View {
                                     }
                                 }
                             } label: {
-                                Label("一键深度抹痕", systemImage: "shield.lefthalf.filled")
+                                Label(vmCfg.enableMagiskRoot ? "深度属性抹痕" : "优化遥测与微抖", systemImage: "shield.lefthalf.filled")
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(ui.isAuditing)
@@ -200,6 +200,8 @@ struct AgentAPIView: View {
 
                         HStack(spacing: 18) {
                             Toggle("启用免 Root 内核拟人触控（uinput 无 INJECTED 标记 + 随机落点 + 贝塞尔曲线）", isOn: $server.humanizedInput)
+                                .font(.caption)
+                            Toggle("随 DroidBox 启动自动开启（更新/重启后保持隧道与 AI 助手不断连）", isOn: $server.autoStartOnLaunch)
                                 .font(.caption)
                             if !store.physicalDevices.isEmpty {
                                 Toggle("默认优先路由到已连接的物理真机", isOn: $server.preferPhysicalDevice)
