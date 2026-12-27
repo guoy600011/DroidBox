@@ -15,6 +15,8 @@ final class InstanceDetailUIState: ObservableObject {
     @Published var batteryLevel = 78
     @Published var batteryCharging = false
     @Published var showDeleteConfirm = false
+    @Published var showRenamePopover = false
+    @Published var renameDraft = ""
     @Published var activeSubTab = 0
 
     init(config: VMInstanceConfig) {
@@ -90,6 +92,36 @@ struct InstanceDetailView: View {
                     HStack(spacing: 8) {
                         Text(config.displayName)
                             .font(.title2.bold())
+
+                        Button {
+                            ui.renameDraft = config.displayName
+                            ui.showRenamePopover = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("修改虚拟机名称")
+                        .popover(isPresented: $ui.showRenamePopover) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("重命名虚拟机")
+                                    .font(.headline)
+                                TextField("输入新的名称（支持中文/英文）", text: $ui.renameDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { commitRename() }
+                                HStack {
+                                    Spacer()
+                                    Button("取消") { ui.showRenamePopover = false }
+                                    Button("保存") { commitRename() }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(ui.renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                            .padding(14)
+                            .frame(width: 270)
+                        }
 
                         Text(state.statusLabel)
                             .font(.caption.bold())
@@ -861,6 +893,13 @@ struct InstanceDetailView: View {
                 store.showToast("📍 已更新定位：\(label)")
             }
         }
+    }
+
+    private func commitRename() {
+        let newName = ui.renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else { return }
+        store.renameInstance(config, to: newName)
+        ui.showRenamePopover = false
     }
 
     private func sendQuickText() {

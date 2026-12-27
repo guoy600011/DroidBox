@@ -408,7 +408,7 @@ final class AgentAPIServer: ObservableObject {
 
         // 1. 公开健康检查（不返回设备敏感信息）
         if req.method == "GET" && req.path == "/health" {
-            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
+            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.3"
             return makeJSONResponse(status: 200, payload: [
                 "ok": true,
                 "service": "DroidBox Agent API",
@@ -909,13 +909,25 @@ final class AgentAPIServer: ObservableObject {
         return (400, makeJSONResponse(status: 400, payload: ["ok": false, "error": "Provide apkPath or url"]), "缺少 apkPath/url")
     }
 
-    // MARK: - 设备辅助查询与图像缩放（支持真机优先路由）
+    // MARK: - 设备辅助查询与图像缩放（支持真机优先 -> 纯净无插件虚拟机优先 -> Root 虚拟机兜底）
+
+    private func isMagiskRootEmulator(serial: String) -> Bool {
+        guard let store else { return false }
+        if let inst = store.instances.first(where: { store.runtimeStates[$0.id]?.serial == serial }) {
+            return inst.enableMagiskRoot
+        }
+        return false
+    }
 
     private func pickDefaultSerial(from devices: [ConnectedAndroidDevice]) -> String? {
         let ready = devices.filter { $0.isReady }
         guard !ready.isEmpty else { return nil }
         if preferPhysicalDevice, let phys = ready.first(where: { $0.isPhysical }) {
             return phys.serial
+        }
+        // 多台虚拟机同时在线时，自动优先选择纯净无 Magisk 插件的实例给 AI 助手，避开 Root 机触发插件拦截
+        if let cleanVM = ready.first(where: { !$0.isPhysical && !isMagiskRootEmulator(serial: $0.serial) }) {
+            return cleanVM.serial
         }
         return ready.first?.serial
     }
@@ -929,6 +941,9 @@ final class AgentAPIServer: ObservableObject {
         }
         if preferPhysicalDevice, let phys = ready.first(where: { $0.isPhysical }) {
             return phys
+        }
+        if let cleanVM = ready.first(where: { !$0.isPhysical && !isMagiskRootEmulator(serial: $0.serial) }) {
+            return cleanVM
         }
         return ready.first
     }

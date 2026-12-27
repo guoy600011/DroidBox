@@ -424,6 +424,24 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 随时快速重命名虚拟机（运行中也可直接改名，立即更新侧边栏与配置，下次开窗自动使用新标题）
+    func renameInstance(_ config: VMInstanceConfig, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != config.displayName else { return }
+        var updated = config
+        updated.displayName = trimmed
+        do {
+            try emulatorManager.saveConfig(updated)
+            if let idx = instances.firstIndex(where: { $0.id == config.id }) {
+                instances[idx] = updated
+            }
+            appendLog("✏️ 已重命名虚拟机：「\(config.displayName)」→「\(trimmed)」")
+            showToast("✏️ 已改名为「\(trimmed)」")
+        } catch {
+            appendLog("❌ 重命名失败：\(error.localizedDescription)")
+        }
+    }
+
     func cloneInstance(_ source: VMInstanceConfig) {
         guard !(runtimeStates[source.id]?.isRunning ?? false) else {
             showToast("请先停止该虚拟机再进行克隆")
